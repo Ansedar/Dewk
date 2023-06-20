@@ -92,9 +92,9 @@ class DewkDB:
     def insert(self, data):
         # for row in data:
             # for items in row
-        keys = self.getRowTitle(data)
-        values = self.getRowContent(data)
-        self.cur.execute(f'INSERT INTO records ({keys}) VALUES ({values})')
+        row_name = self.getRowTitle(data)
+        row_content = self.getRowContent(data)
+        self.cur.execute(f'INSERT INTO records ({row_name}) VALUES ({row_content})')
         
                     # data[IMod]},{
                     # data[ISN]},{
@@ -110,29 +110,8 @@ class DewkDB:
                     # data[S2Humi]},))
         self.con.commit()
         
-    def insert_multiple(self, data): ## TODO: TEST IF THIS WORKS
-        keys = []
-        values = []
-        for block in data:
-            print(block)
-            try:
-                keys.append(block.keys())
-                values.append(block.values())
-                
-            except:
-                print("Got bad data block in 121 dewkdb.py")
-                
-        for nth in range(len(interpreted_data_blocks)):
-            current_keys = interpreted_data_blocks[nth].keys()
-            keys.append(current_keys)
-            for k in current_keys:
-                current_values.append(interpreted_data_blocks[nth][k])
-            values.append(current_values)
-        self.cur.executemany(f'INSERT INTO records ({keys}) VALUES ({values})')
-        self.con.commit()
-        
-        return {"keys":keys,"values":values}
-        
+    def insert_multiple(self, data): ## TODO
+        pass
     def todaysdate():
         return datetime.now().strftime("%Y-%m-%d")
     def getDBFromToDates(self, start, end=todaysdate()):
