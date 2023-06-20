@@ -77,6 +77,7 @@ class Interpreter:
         self.file_checksum = 0
         self.start_datetime = False
         self.collected_data = [[],[]]
+        #self.intd_data_dics_block_list = []
         self.ir=[0]*2
 ## fist def 
 
@@ -221,10 +222,12 @@ class Interpreter:
         return [temp,hum,rec_len]
 
     def interpret_data(self):
-        instructions = [0]
+        instructions = []
+        intd_data_dics_block_list = []
         while True:
             instructions = self.interpret_header()
             if instructions == None:
+                print("no instructions")
                 break
             date_start = instructions['dattim']
             data = self.collect_data(instructions)
@@ -241,9 +244,9 @@ class Interpreter:
             
             # ########################### KEEP ####################################
             for d in range(data[2]):
-                #print(day.toString("yyMMdd "), time.addSecs(d_time).toString("hhmm "), "t: ", data[0][d], "h: ", data[1][d])
-                #600:  self.TIME_INTERVAL_LIST[self.ir[0]]
-                #d_time+=instructions['interv']
+                # print(day.toString("yyMMdd "), time.addSecs(d_time).toString("hhmm "), "t: ", data[0][d], "h: ", data[1][d])
+                # #600:  self.TIME_INTERVAL_LIST[self.ir[0]]
+                # d_time+=instructions['interv']
             # ########################### KEEP ####################################
                 fdata = {
                     'IMod':instructions['instru'][0].decode(),
@@ -264,7 +267,10 @@ class Interpreter:
                     'RecOpt':instructions['recopt'].decode(),
                     'Alarms':instructions['alarms'].hex()
                 }
-                self.temp_data.extend(fdata) ######### last poijn
+                
+                intd_data_dics_block_list.append(fdata) ######### last poijn 
+                d_time+=instructions['interv']
+        return intd_data_dics_block_list
             
     def interpret_data_to_db(self, dbname=None):
         instructions = [0]
@@ -316,7 +322,50 @@ class Interpreter:
             # #600:  self.TIME_INTERVAL_LIST[self.ir[0]]
             # self.start_datetime.time().addSecs(600)
 # date_time 
-    
+    def interpret_data_multiple_db(self):
+        instructions = [0]
+        if dbname == None:
+            db = DewkDB()
+        else:
+            db = DewkDB(dbname)
+        while True:
+            instructions = self.interpret_header()
+            if instructions == None:
+                break
+            date_start = instructions['dattim']
+            data = self.collect_data(instructions)
+            if data == None:
+                print('data brokn')
+                break
+            if data[0] == [] or data[1] == [] or data[2] == 0:
+                print("no more d,  Interpreter  337")
+                break
+            day = date_start.date()
+            time = date_start.time()
+            d_time = time.second()
+            
+            for d in range(data[2]):
+                fdata = {
+                    'IMod':instructions['instru'][0].decode(),
+                    'ISN':instructions['instru'][1].decode(),
+                    'IVer':instructions['instru'][2].decode(),
+                    'Mod1':instructions['senone'][0].decode(),
+                    'SN1':instructions['senone'][1].decode(),
+                    'ID1':instructions['senone'][2].decode(),
+                    'Mod2':instructions['sentwo'][0].decode(),
+                    'SN2':instructions['sentwo'][1].decode(),
+                    'ID2':instructions['sentwo'][2].decode(),
+                    'Date':instructions['dattim'].date().toString('yyyy-MM-dd'),
+                    'Time':instructions['dattim'].time().addSecs(d_time).toString('hhmm'),
+                    'S1Temp':data[0][d],
+                    'S1Humi':data[1][d],
+                    'S2Temp':0,
+                    'S2Humi':0,
+                    'RecOpt':instructions['recopt'].decode(),
+                    'Alarms':instructions['alarms'].hex()
+                }
+                db.insert(fdata)
+                d_time+=instructions['interv']
                     
     def header_start(self):
         return self.openFile.read(1)
@@ -464,13 +513,26 @@ if __name__ == '__main__':
     data = "./dumpfile.loo"
 
     I = Interpreter(data)
-    I.interpret_data()
+    db = DewkDB()
+    
+    interpreted_data_blocks = I.interpret_data()
+    print(len(interpreted_data_blocks))
+    
+    ## usigng I.interpret_data()
+    # for nth in range(len(interpreted_data_blocks)):
+        # for k in interpreted_data_blocks[nth].keys():
+            # print("K: ", k,":::",interpreted_data_blocks[nth][k])
+    for nth in range(len(interpreted_data_blocks)):
+        for k in interpreted_data_blocks[nth].keys():
+            print("K: ", k,":::",interpreted_data_blocks[nth][k])
+    #db.insert_multiple(interpreted_data_blocks)
+    
     # checksum really works
-    try:
-        if I.checksumOfFile(I.fileToBeSum_checked(data)) == 0:  ## I.file to be sum-checked(filename)
-            I.interpret_data_to_db()
-        else:
-            print("checksum fail redownload file")
-    except:
-        print('checksum failed')
+    # try:
+        # if I.checksumOfFile(I.fileToBeSum_checked(data)) == 0:  ## I.file to be sum-checked(filename)
+            # I.interpret_data_to_db()
+        # else:
+            # print("checksum fail redownload file")
+    # except:
+        # print('checksum failed')
     input()
