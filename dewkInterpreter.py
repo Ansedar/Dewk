@@ -333,19 +333,19 @@ class Interpreter:
             if instructions == None:
                 break
             date_start = instructions['dattim']
-            data = self.collect_data(instructions)
-            if data == None:
-                print('data brokn')
+            data_th = self.collect_data_th(instructions)
+            if data_th == None:
+                print('data_th brokn')
                 break
-            if data[0] == [] or data[1] == [] or data[2] == 0:
+            if data_th[0] == [] or data_th[1] == [] or data_th[2] == 0:
                 print("no more d,  Interpreter  337")
                 break
             day = date_start.date()
             time = date_start.time()
             d_time = time.second()
             
-            for d in range(data[2]):
-                fdata = {
+            for d in range(data_th[2]):
+                fdata_th = {
                     'IMod':instructions['instru'][0].decode(),
                     'ISN':instructions['instru'][1].decode(),
                     'IVer':instructions['instru'][2].decode(),
@@ -357,14 +357,14 @@ class Interpreter:
                     'ID2':instructions['sentwo'][2].decode(),
                     'Date':instructions['dattim'].date().toString('yyyy-MM-dd'),
                     'Time':instructions['dattim'].time().addSecs(d_time).toString('hhmm'),
-                    'S1Temp':data[0][d],
-                    'S1Humi':data[1][d],
+                    'S1Temp':data_th[0][d],
+                    'S1Humi':data_th[1][d],
                     'S2Temp':0,
                     'S2Humi':0,
                     'RecOpt':instructions['recopt'].decode(),
                     'Alarms':instructions['alarms'].hex()
                 }
-                db.insert(fdata)
+                db.insert(fdata_th)
                 d_time+=instructions['interv']
                     
     def header_start(self):
@@ -510,22 +510,22 @@ class Interpreter:
 
 if __name__ == '__main__':
 
-    data = "./dumpfile.loo"
+    datafile = "./dumpfile.loo"
 
-    I = Interpreter(data)
+    I = Interpreter(datafile)
     db = DewkDB()
     
     interpreted_data_blocks = I.interpret_data()
-    print(len(interpreted_data_blocks))
+    #print(len(interpreted_data_blocks))
     
     ## usigng I.interpret_data()
     # for nth in range(len(interpreted_data_blocks)):
         # for k in interpreted_data_blocks[nth].keys():
             # print("K: ", k,":::",interpreted_data_blocks[nth][k])
-    for nth in range(len(interpreted_data_blocks)):
-        for k in interpreted_data_blocks[nth].keys():
-            print("K: ", k,":::",interpreted_data_blocks[nth][k])
-    #db.insert_multiple(interpreted_data_blocks)
+    # for nth in range(len(interpreted_data_blocks)):
+        # for k in interpreted_data_blocks[nth].keys():
+            # print("K: ", k,":::",interpreted_data_blocks[nth][k])
+    db.insert_multiple(interpreted_data_blocks)
     
     # checksum really works
     # try:
