@@ -96,39 +96,48 @@ class DewkDB:
         values = self.getRowContent(data)
         self.cur.execute(f'INSERT INTO records ({keys}) VALUES ({values})')
         
-                    # data[IMod]},{
-                    # data[ISN]},{
-                    # data[IVer]},{
-                    # data[Mod]},{
-                    # data[SN]},{
-                    # data[ID]},{
-                    # data[Date]},{
-                    # data[Time]},{
-                    # data[S1Temp]},{
-                    # data[S1Humi]},{
-                    # data[S2Temp]},{
-                    # data[S2Humi]},))
+                    # 'IMod':instructions['instru'][0].decode(),
+                    # 'ISN':instructions['instru'][1].decode(),
+                    # 'IVer':instructions['instru'][2].decode(),
+                    # 'Mod1':instructions['senone'][0].decode(),
+                    # 'SN1':instructions['senone'][1].decode(),
+                    # 'ID1':instructions['senone'][2].decode(),
+                    # 'Mod2':instructions['sentwo'][0].decode(),
+                    # 'SN2':instructions['sentwo'][1].decode(),
+                    # 'ID2':instructions['sentwo'][2].decode(),
+                    # 'Date':instructions['dattim'].date().toString('yyyy-MM-dd'),
+                    # 'Time':instructions['dattim'].time().addSecs(d_time).toString('hhmm'),
+                    # 'S1Temp':data_th[0][d],
+                    # 'S1Humi':data_th[1][d],
+                    # 'S2Temp':0,
+                    # 'S2Humi':0,
+                    # 'RecOpt':instructions['recopt'].decode(),
+                    # 'Alarms':
+                    
         self.con.commit()
         
-    def insert_multiple(self, data): ## TODO: TEST IF THIS WORKS
-        keys = []
-        values = []
-        for block in data:
-            print(block)
+    def insert_multiple(self, interpreted_data_blocks): #works
+        #keys = []
+        #values = []
+        blks = []
+        for block in interpreted_data_blocks:
+            #print(block)
             try:
-                keys.append(block.keys())
-                values.append(block.values())
-                
+                ##keys.append(block.keys())
+                ##values.append(block.values())
+                blks.append(block)
             except:
                 print("Got bad data block in 121 dewkdb.py")
                 
-        for nth in range(len(interpreted_data_blocks)):
-            current_keys = interpreted_data_blocks[nth].keys()
-            keys.append(current_keys)
-            for k in current_keys:
-                current_values = interpreted_data_blocks[nth][k] 
-            values.append(current_values)
-        self.cur.executemany(f'INSERT INTO records ({keys}) VALUES ({values})')
+        # for nth in range(len(interpreted_data_blocks)):
+            # current_keys = interpreted_data_blocks[nth].keys()
+            # keys.append(current_keys)
+            # for k in current_keys:
+                # current_values = interpreted_data_blocks[nth][k] 
+            # values.append(current_values)
+        #print("\n ☺☻values: \n",values)
+        #print(values)
+        self.cur.executemany('INSERT INTO records VALUES(:IMod,:ISN,:IVer,:Mod1,:SN1,:ID1,:Mod2,:SN2,:ID2,:Date,:Time,:S1Temp,:S1Humi,:S2Temp,:S2Humi,:RecOpt,:Alarms)', blks)
         self.con.commit()
         
         return {"keys":keys,"values":values}
@@ -151,7 +160,7 @@ class DewkDB:
 if __name__ == '__main__':
     dbdata = DewkDB()
     
-    sel_dat = dbdata.getDBFromToDates('2023-10-13','2023-12-13')
+    sel_dat = dbdata.getDBFromToDates('2023-05-01','2023-05-30')
     print(dbdata.datatable(sel_dat))
     # dbdata.insert(sample)
     # dbdata.insert(sample2)
