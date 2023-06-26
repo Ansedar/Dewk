@@ -32,27 +32,51 @@ class MainWindow(QMainWindow):
         self.date_widget_start.setCalendarPopup(True)
         self.date_widget_start.setToolTip("Beginning of time")
         self.date_widget_start.setDisplayFormat("dd MMM yyyy hh:mm")
+        self.date_widget_start.setMaximumWidth(140) ## ok
+        self.date_widget_start.setMinimumWidth(140) ## ok
         ##      STO
         self.date_widget_stop = QDateTimeEdit(QDateTime.currentDateTime(), self)
         self.date_widget_stop.setCalendarPopup(True)
         self.date_widget_stop.setToolTip("Ending of time")
         self.date_widget_stop.setDisplayFormat("dd MMM yyyy hh:mm")
-        # button.setCheckable(True)
-        # retrieve_data_btn.setMaximumWidth(140)
-        # view_db_btn.setMaximumWidth(140)
-        # retrieve_data_btn.setMinimumWidth(140)
-        # view_db_btn.setMinimumWidth(140)
-        # button.setChecked(self.btn_ched)
+        self.date_widget_stop.setMaximumWidth(140) ## ok
+        self.date_widget_stop.setMinimumWidth(140) ## ok
+        ##    FC       F to C
+        FC_btn = QPushButton("Farenheit")
+        FC_btn.setCheckable(True)
+        FC_btn.setMaximumWidth(140)
+        FC_btn.setMinimumWidth(140)
+        ## RETRIEVE DATA BTN
+        retrieve_data_btn.setMaximumWidth(140)
+        view_db_btn.setMaximumWidth(140)
+        retrieve_data_btn.setMinimumWidth(140)
+        view_db_btn.setMinimumWidth(140)
+        ## OOT MIN MAX BOXES
+        Temperature_OOT_label = QLabel("Temperature OOT")
+        Humidity_OOT_label = QLabel("Humidity OOT")
+        #temp
+        self.temperature_OOT_min = QLineEdit(self) ## TODO
+        self.temperature_OOT_min.setMaximumWidth(70)
+        self.temperature_OOT_min.setMinimumWidth(70)
+        self.temperature_OOT_max = QLineEdit(self) ## TODO
+        self.temperature_OOT_max.setMaximumWidth(70)
+        self.temperature_OOT_max.setMinimumWidth(70)
+        #hum
+        self.humidity_OOT_min = QLineEdit(self) ## TODO
+        self.humidity_OOT_min.setMaximumWidth(70)
+        self.humidity_OOT_min.setMinimumWidth(70)
+        self.humidity_OOT_max = QLineEdit(self) ## TODO
+        self.humidity_OOT_max.setMaximumWidth(70)
+        self.humidity_OOT_max.setMinimumWidth(70)
+        #button.setChecked(self.btn_ched)
         
         # self.setCentralWidget(button)'
         # left_side_size = QSize()
         # left_side_size.setWidth(100)
         # left_side_size.setHeight(15)
         
-        # self.date_widget_start.setMaximumWidth(140)
-        # self.date_widget_start.setMinimumWidth(140)
-        # self.date_widget_stop.setMaximumWidth(140)
-        # self.date_widget_stop.setMinimumWidth(140)
+        
+        
         ##      LR
         lr_split = QHBoxLayout()
         ##      LV
@@ -61,12 +85,24 @@ class MainWindow(QMainWindow):
         left_side_layout.addWidget(self.date_widget_stop)
         
         left_side_layout.addWidget(retrieve_data_btn)
-        self.OOT_min_in = QLineEdit(self)
-        self.OOT_max_in = QLineEdit(self)
-        left_side_layout.addWidget(self.OOT_min_in)
-        left_side_layout.addWidget(self.OOT_max_in)
-        left_side_layout.addWidget(view_db_btn)
         
+        
+        temperature_OOT_layout = QHBoxLayout()
+        temperature_OOT_layout.addWidget(self.temperature_OOT_min)
+        temperature_OOT_layout.addWidget(self.temperature_OOT_max)
+        
+        humidity_OOT_layout = QHBoxLayout()
+        humidity_OOT_layout.addWidget(self.humidity_OOT_min)
+        humidity_OOT_layout.addWidget(self.humidity_OOT_max)
+        
+        left_side_layout.addWidget(Temperature_OOT_label)  ## temp oot lbl
+        left_side_layout.addLayout(temperature_OOT_layout)
+        
+        left_side_layout.addWidget(Humidity_OOT_label)
+        left_side_layout.addLayout(humidity_OOT_layout)
+        
+        left_side_layout.addWidget(view_db_btn)
+        left_side_layout.addWidget(FC_btn)
         left_side_layout.setContentsMargins(0,0,0,0)
         left_side_layout.setSpacing(0)
         left_side_layout.setGeometry(QRect(0,0,0,0))
@@ -78,9 +114,10 @@ class MainWindow(QMainWindow):
         # spacing_widget = QWidget()
         # spacing_widget_layout = QVBoxLayout()
         # spacing_widget.setLayout(spacing_widget_layout)
-        spacer_label=QLabel("")
-        # spacer_label.setMaximumWidth(140)
-        # spacer_label.setMinimumWidth(140)
+        spacer_label=QLabel("SPACER LABERL")
+        spacer_label.setMaximumWidth(140)
+        spacer_label.setMinimumWidth(140)
+        #spacer_label.setBackgorundColor(PySide6.QtGui.QColor.fromRgb(100,0,0,255))
         bottom_spacing_layout.addWidget(spacer_label)
         bottom_spacing_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         # bottom_spacing_layout.setContentsMargins(0,0,0,0)
@@ -95,6 +132,7 @@ class MainWindow(QMainWindow):
         # alabel = QLabel("right side")
         # alabel.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
         self.data_view = QTableView()
+        # self.data_view.setHorizontalHeader()
         data = []
         self.model = TableModel(data)
         self.data_view.setModel(self.model)
