@@ -138,9 +138,12 @@ class DewkDB:
         #print("\n ☺☻values: \n",values)
         #print(values)
         self.cur.executemany('INSERT INTO records VALUES(:IMod,:ISN,:IVer,:Mod1,:SN1,:ID1,:Mod2,:SN2,:ID2,:Date,:Time,:S1Temp,:S1Humi,:S2Temp,:S2Humi,:RecOpt,:Alarms)', blks)
-        self.con.commit()
+        
         
         return {"keys":keys,"values":values}
+        
+    def commit_to_DB(self):
+        self.con.commit()
         
     def todaysdate():
         return datetime.now().strftime("%Y-%m-%d")
