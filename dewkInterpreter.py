@@ -225,12 +225,12 @@ class Interpreter:
         instructions = []
         intd_data_dics_block_list = []
         while True:
-            instructions = self.interpret_header()
+            instructions = self.interpret_header() ## Header gives instructions to interpret data properly
             if instructions == None:
                 print("no instructions")
                 break
             date_start = instructions['dattim']
-            data = self.collect_data(instructions)
+            data = self.collect_data(instructions) ## Data is collected using collect_data()
             if data == None:
                 print('data brokn')
                 break

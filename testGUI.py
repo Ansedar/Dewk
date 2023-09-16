@@ -21,6 +21,18 @@ class MainWindow(QMainWindow):
         super(MainWindow, self).__init__(*args, **kwargs)
         #self.btn_ched = True
         self.setWindowTitle("The Dewk's Data Base Manager")
+        
+        self.progress =  QProgressBar(self)
+        self.progress.setGeometry(200, 80, 250, 20)
+        #self.statusBar().showMessage(str("Ready"))
+        #self.setStatusBar()
+        stylesheet = (
+            
+            "left_side_layout{color:lime;background-color:#333}"
+        )
+        
+        
+        
         ##      RFD
         retrieve_data_btn = QPushButton("&Retrieve from Dewk")
         retrieve_data_btn.clicked.connect(self.retrieveDataBtn)
@@ -51,9 +63,20 @@ class MainWindow(QMainWindow):
         view_db_btn.setMaximumWidth(140)
         retrieve_data_btn.setMinimumWidth(140)
         view_db_btn.setMinimumWidth(140)
+        ## MORE BTN
+        show_more = QPushButton("Show More")
+        show_more.setCheckable(True)
+        show_more.setMaximumWidth(140)
+        show_more.setMinimumWidth(140)
         ## OOT MIN MAX BOXES
-        Temperature_OOT_label = QLabel("Temperature OOT")
-        Humidity_OOT_label = QLabel("Humidity OOT")
+        Temperature_OOT_label = QPushButton("Temperature OOT")
+        Temperature_OOT_label.setCheckable(True)
+        Temperature_OOT_label.setMaximumWidth(140)
+        Temperature_OOT_label.setMinimumWidth(140)
+        Humidity_OOT_label = QPushButton("Humidity OOT")
+        Humidity_OOT_label.setCheckable(True)
+        Humidity_OOT_label.setMaximumWidth(140)
+        Humidity_OOT_label.setMinimumWidth(140)
         #temp
         self.temperature_OOT_min = QLineEdit(self) ## TODO
         self.temperature_OOT_min.setMaximumWidth(70)
@@ -79,6 +102,7 @@ class MainWindow(QMainWindow):
         
         ##      LR
         lr_split = QHBoxLayout()
+        
         ##      LV
         left_side_layout = QVBoxLayout()
         left_side_layout.addWidget(self.date_widget_start)
@@ -103,9 +127,10 @@ class MainWindow(QMainWindow):
         
         left_side_layout.addWidget(view_db_btn)
         left_side_layout.addWidget(FC_btn)
+        left_side_layout.addWidget(show_more)
         left_side_layout.setContentsMargins(0,0,0,0)
-        left_side_layout.setSpacing(0)
-        left_side_layout.setGeometry(QRect(0,0,0,0))
+        #left_side_layout.setSpacing(0)
+        #left_side_layout.setGeometry(QRect(0,0,0,0))
         #left_side_layout.addSpacing(100)
         
         left_side_layout.update()
@@ -171,6 +196,9 @@ class MainWindow(QMainWindow):
         
         self.database = DewkDB()
         
+        
+        #self.setStyleSheet(stylesheet)
+        
         # cols = 6
         # firstDayCalendar = QCalendarWidget()
         # lastDayCalendar = QCalendarWidget()
@@ -226,7 +254,8 @@ class MainWindow(QMainWindow):
         I = Interpreter(dumpfilename)
         try:
             if I.checksumOfFile(I.fileToBeSum_checked(dumpfilename)) == 0:
-                I.interpret_data_to_db()
+                self.database.insert_multiple(I.interpret_data())
+                self.database.commit_to_DB()
             else:
                 print("checksum fail redownload file")
         except:
@@ -234,6 +263,7 @@ class MainWindow(QMainWindow):
         
             
     def viewDBBtn(self, c,):
+        #self.statusBar().showMessage(str("Collecting data from database..."))
         date_start = self.date_widget_start.date().toString("yyyy-MM-dd")
         date_stop =  self.date_widget_stop.date().toString("yyyy-MM-dd")
         print(date_start)
@@ -250,6 +280,7 @@ class MainWindow(QMainWindow):
         # ]
         self.model = TableModel(data)
         self.data_view.setModel(self.model)
+        #self.statusBar().showMessage(str("Ready"))
 
 
 
@@ -263,11 +294,9 @@ class MainWindow(QMainWindow):
 
 if __name__ == '__main__':
 
-    dewk = QApplication(sys.argv)
+    app = QApplication(sys.argv)
     window = MainWindow()
     window.show()
 
-    sys.exit(dewk.exec())
+    sys.exit(app.exec())
 
-
-    datetime.strptime('01','%m')
