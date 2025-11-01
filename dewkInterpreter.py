@@ -1,38 +1,5 @@
 from PyQt6.QtCore import QDateTime
 from dewkdb import DewkDB
-    # #lineBytes=np.array(['0','1'])
-    # byteList=[]
-    # ## Open RecordFilename as record 'r'ead 'b'ytes  // try // open().splitlines() // [line.rstrip('\n') for line in file] // for no newline
-      # ## Scan line Zero
-         # ## Creates an array the size of the current line
-            # ## for each byte in line 
-                # ## insert byte at nthbyte position of array
-    # with open(RecordFilename, 'rb') as record: 
-        # for line in record:
-            # for byte in line:
-                # byteList.append(byte)
-        # if byteList[0] == b'\x80':
-            # print('log format version: ', byteList[1])
-           # ## if r == b"x\80" or step > 0: #80 is header
-    # #print(lineBytes[:])
-    # #userInput = input().lower()
-
-
-## todo
-
-## get bytes into a list/array to select and identify it's position and calculate other values accordingly
-
-
-## get data From file
-##    - doesn't have #11 header 
-##    - comes whole not in blocks
-## get data from source
-##    - comes in 256 b blocks
-##    - haz #11 header
-## put data on file
-## convert data from bin to text 
-## convert data from text to bin
-
 
 class Interpreter:
     def __init__(self, data):
