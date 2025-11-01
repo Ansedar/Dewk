@@ -36,6 +36,7 @@ from dewkdb import DewkDB
 
 class Interpreter:
     def __init__(self, data):
+        self.EOF = b''
         self.START_HEADER = b'\x80'
         self.RECORDING_OPTION = b'\x81'
         self.CH1_BASE_TEMP = b'\x82'
@@ -141,7 +142,7 @@ class Interpreter:
                     # # # # # # # # # # # # # END OF DATA COLLECTION (8F)  # # # # # # # # # # # # 
                     #self.DataInterpreter(dt, recopt, ir)
                     return instructions
-                    break
+
                 case self.CHECKSUM: 
                     # # # # # # # # # # # # # ENF OF FILE  # # # # # # # # # # # #      EOF
                     # print("############EOF################")
@@ -156,7 +157,12 @@ class Interpreter:
 #collect_measured_data returns [temp,hum,rec_len] from interpret_header / temp and hum readings 
 ##for the total record length
     def collect_measured_data(self, instructions): 
-        # print("collecting data dasssssssssssssssssssssssssss")
+
+        ch1_bt = None
+        ch1_bh = None
+        ch2_bt = None
+        ch2_bh = None
+
         turn = True
         temp = []
         hum = []
@@ -199,13 +205,18 @@ class Interpreter:
                     # print("############EOF################")
                     self.openFile.read(1)
                     self.openFile.read(1)
-                    
+                    break
+                case self.EOF:
+                    print('dewkInterpreter.py - collect_measured_data: EOF reached and no checksum or othe end found file might be corrupted or not it')
                     break
                 case _:
                     # resolution hex val [0] is for hum dec places, reslution hex val [1] is for temperature 
                     # Ok seriously though I don't remembe wtf is going on here whats the difference between dec_places and n_dec_places
+                    if ch1_bt is None and ch1_bh is None and ch2_bt is  None and ch2_bh is None:
+                        print("No base found, dewkInterpreter Collect measured data")
+                        pass
                     if turn:
-                        print('ch1_bt: ', ch1_bt)
+                        #print('ch1_bt: ', ch1_bt) th fuck
                         print(rec_len)
                         rec_len += 1
                         new_temp=ch1_bt + dec_places_t*self.tci(int.from_bytes(read_byte, 'big'))
@@ -224,7 +235,7 @@ class Interpreter:
                         hum.append(round(new_hum, n_dec_places_h ))
                         #print(twoscompvalh, ' -- ', read_byte, ' :: ', ch1_bh)
                         turn = True
-                    break
+                    continue
         ## Barely any clue on how this all works but this returns temp and hum readings for the total duration of the record length 
         return [temp,hum,rec_len]
 
@@ -235,7 +246,7 @@ class Interpreter:
              ## Header gives instructions to interpret data properly interpret_header 
              ## Sorts the instrutions into a dictionary
             instructions = self.interpret_header()
-            if instructions == None:
+            if instructions is None:
                 print("no instructions")
                 break
             date_start = instructions['dattim']
@@ -259,26 +270,26 @@ class Interpreter:
                 # d_time+=instructions['interv']
             # ########################### KEEP ####################################
                 fdata = {
-                    'IMod':instructions['instru'][0].decode(),
-                    'ISN':instructions['instru'][1].decode(),
-                    'IVer':instructions['instru'][2].decode(),
-                    'Mod1':instructions['senone'][0].decode(),
-                    'SN1':instructions['senone'][1].decode(),
-                    'ID1':instructions['senone'][2].decode(),
-                    'Mod2':instructions['sentwo'][0].decode(),
-                    'SN2':instructions['sentwo'][1].decode(),
-                    'ID2':instructions['sentwo'][2].decode(),
+                    'IMod':instructions['instru'][0],#.decode(),
+                    'ISN':instructions['instru'][1],#.decode(),
+                    'IVer':instructions['instru'][2],#.decode(),
+                    'Mod1':instructions['senone'][0],#.decode(),
+                    'SN1':instructions['senone'][1],#.decode(),
+                    'ID1':instructions['senone'][2],#.decode(),
+                    'Mod2':instructions['sentwo'][0],#.decode(),
+                    'SN2':instructions['sentwo'][1],#.decode(),
+                    'ID2':instructions['sentwo'][2],#.decode(),
                     'Date':instructions['dattim'].date().toString('yyyy-MM-dd'),
                     'Time':instructions['dattim'].time().addSecs(d_time).toString('hhmm'),
                     'S1Temp':data[0][d],
                     'S1Humi':data[1][d],
                     'S2Temp':0,
                     'S2Humi':0,
-                    'RecOpt':instructions['recopt'].decode(),
+                    'RecOpt':instructions['recopt'].hex(),
                     'Alarms':instructions['alarms'].hex()
                 }
                 
-                intd_data_dics_block_list.append(fdata) ######### last poijn 
+                intd_data_dics_block_list.append(fdata) ######### last poijn
                 d_time+=instructions['interv']
         return intd_data_dics_block_list
             
@@ -393,7 +404,7 @@ class Interpreter:
         b[1] = int.from_bytes(self.openFile.read(1), 'big')
         n = f'{b[0]}.{b[1]}'
         print(type(eval(n)))
-        return eval(n)        
+        return float(n)
         
         # Opens the file and reads and returns alarm settings of dewk
     def alarm_settings(self):
