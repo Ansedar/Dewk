@@ -11,6 +11,7 @@ from PyQt6.QtCore import *
 #  import re
 # import codecs
 from datetime import datetime
+from datetime import timedelta
 #import xlsxwriter
 # from xlsx1620format import ExcelFromCSV_1620A
 # from interpreter import *
@@ -25,7 +26,8 @@ programExit = False
 
 class Query:
     def __init__(self):
-        query_return = pyqtSignal(bool)
+        #self.query_return = pyqtSignal(bool)
+        self.connectedSuccessfully = False
         SelectedSettings = 'default'
         # # # Reading Configs # # #
         self.config = configparser.ConfigParser()
@@ -42,80 +44,153 @@ class Query:
         # Data settings
         self.encodingType = self.config[SelectedSettings]['type']
         self.encodingError = self.config[SelectedSettings]['error']
-        try:
-            r=True
-            self.ser = serial.Serial(self.PORT, self.BAUD, bytesize=int(self.BITE_SIZE), parity=self.PARITY, stopbits=int(self.STOP_BITS), timeout=int(self.TIMEOUT), xonxoff=int(self.XON_XOFF), rtscts=int(self.RTSCTS), write_timeout=3)
-            query_return.emit(r)
-        except:
-            r=False
-            query_return.emit(r)
-        # Returns
-        self.progress = None
-    
-    def tell(self,msg):
-        self.ser.write(msg.encode())
-        pass
+        ## Might remove the below if statement and add it to each function that requires
+        ## to open the connection so the connection can stay closed by default
+        #self.serialConnection = serial.Serial('COM8')
+        self.serialConnection = serial.Serial(
+            self.PORT,
+            self.BAUD,
+            bytesize=int(self.BITE_SIZE),
+            parity=self.PARITY,
+            stopbits=int(self.STOP_BITS),
+            timeout=float(self.TIMEOUT)
+        )
+            # , xonxoff=bool(self.XON_XOFF)
+            # , rtscts=bool(self.RTSCTS)
+            # , write_timeout=3
+        # )
         
-    def dewk_init(self):
+        # self.serialConnection.port = self.PORT
+        # self.serialConnection.baudrate = self.BAUD
+        # self.serialConnection.bytesize = serial.EIGHTBITS
+        # self.serialConnection.parity = serial.PARITY_NONE
+        # self.serialConnection.stopbits = serial.STOPBITS_ONE
+        
+        if not self.testSerialComms():
+            exit()
+        
+        self.progress = 0
+    
+    def testSerialComms(self):
         try:
-            self.ser.write('INIT:CONT?\n'.encode())
+            if self.serialConnection.is_open:
+                print('Seria comms where already open.')
+                self.serialConnection.close()
+                self.serialConnection.open()
+                self.serialConnection.close()
+                if not self.dewk_init():
+                    print('comm_error')
+                    exit()
+            else:
+                self.serialConnection.open()
+                self.serialConnection.close()
+                if not self.dewk_init():
+                    print('comm_error')
+                    exit()
+            return True
+        except serial.SerialException as e:
+            print('Serial communications can\'t be properly established.')
+            print(e)
+            return False
+            
+            
+    def say(self,msg=''):
+        try:
+            if not self.serialConnection.is_open:
+                self.serialConnection.open()
+            self.serialConnection.write(msg.encode())
+            self.serialConnection.close()
+            return True
         except:
-            return 0
-        r = self.ser.read(1)
-        if r == None:
-            print('none')
-            return 1
-        print(r.decode())
-        return r.decode()
+            if self.serialConnection.is_open:
+                self.serialConnection.close()
+            return False
+            
+    def listen(self, bytesToRead=1, return_bytes=False):
+        try:
+            if not self.serialConnection.is_open:
+                self.serialConnection.open()
+            msg = self.serialConnection.read(size=bytesToRead)
+            #self.serialConnection.close()
+            if return_bytes is True:
+                return msg
+            else:
+                return msg.decode()
+        except serial.SerialException as ex:
+            print(f'Exception occurred during listen() MORE INFO : {ex}')
+            if self.serialConnection.is_open:
+                self.serialConnection.close()
+            return None
+        
+    def listen_until(self, expecting= b'\r', bytesToRead= None, return_bytes=False):
+        #try:
+        if not self.serialConnection.is_open:
+            self.serialConnection.open()
+        msg = self.serialConnection.read_until(expected=expecting, size=bytesToRead)
+        #self.serialConnection.close()
+        print(msg)
+        if return_bytes is True:
+            return msg
+        else:
+            return msg.decode()
+    
+    def dewk_init(self):
+        self.say('INIT:CONT?\r\n')
+        r = self.listen(1)
+        if r == '1':
+            print(f'good init is {r}')
+            
+            return True
+        else:
+            print(f'bad init is {r}')
+            
+            return False
+        
+        return r
         ##########################################################################
     def open_data_range(self, datarange):
         # datarange format "yyyy,mm,dd,hh,mm,ss,yyyy,mm,dd,hh,mm,ss"
-        self.ser.write(f"DATA:RECORD:OPEN {datarange}\n".encode())
+        self.say(f"DATA:RECORD:OPEN {datarange}\r\n")
         
     def leftToRead(self):
-        self.ser.write('DATA:RECORD:OPEN?\n'.encode())
-        return self.ser.read_until().decode()
+        self.say('DATA:RECORD:OPEN?\r\n')
+        #answer = self.listen_until(expecting='\r')
+        tNow = datetime.now()
+        t30sLater  = timedelta(seconds=3)+tNow
+        while True: ############ TODO PROPER ERROR HANDLING
+            answer = self.listen_until( return_bytes= True)#expecting= '\r',
+            print(answer)# = int(answer)
+            if len(answer) == 0:
+                print('NO DATA WAS OPENED')
+            else:
+                return int(answer)
+                
+            if datetime.now() >= t30sLater:
+                print('leftToRead() timed out, exceptional.')
+                exit() 
+                break
+            
     ## HOW MUCH DATA
     
     ########   STEP  ONE
     def captureBlockSize(self):
-        blockSize = self.ser.read_until(b',')
-
-
-        #print('blksize')
-        #print(blockSize)
-        # if type(blockSize) is type(123):
-            # return blockSize
-        # elif type(blockSize) is type('147'):
-            # return eval(blockSize)
-        # elif type(blockSize) is type(b'\x32\x35\x36'): 
-            # return eval(blockSize.decode())
-        # else:
-            # print('error')
-        blockSize = eval(blockSize[:-1])
-        #print(type(blockSize))
-        #return blockSize.decode() blocksize
-        if blockSize == None:
-            print("74 is none")
-            return 0
-        if type(blockSize) != type(0):
-            print("76 is nan")
-            return 0
+        blockSize = self.listen_until(expecting= b',', return_bytes= True)
+        blockSize = int(blockSize[:-1])
         return blockSize
         
     #########      STEP    TWO
     def removeheader(self):
-        header = self.ser.read(3)
-        #print("header ", header)
+        header = self.listen(bytesToRead=3, return_bytes=True)
+        return header
     
     def nextBlock(self):
-        #print('next block')
-        self.ser.write("DATA:RECORD:READ?\n".encode())
+        self.say("DATA:RECORD:READ?\r\n")
     
     #########      STEP    THREE   
     ## read block of data
     def readBlock(self, blockSize=256):
-        dada = self.ser.read(blockSize)
+        dada = self.listen(blockSize, return_bytes=True)
+        
         return dada
     ##########              DUMP                   #########            #############     ########
     
@@ -129,6 +204,7 @@ class Query:
         except:
             print("ERROR progress")
             pass
+            
     def testdumpbar(self):
         self.start_sig.emit()
         completion = 0
@@ -141,91 +217,57 @@ class Query:
         self.finish_sig.emit()
         
     def dumpDewk(self, datarange):
-        progress_percent = pyqtSignal(int)
-        dumpfilename = pyqtSignal(string)
+        # progress_percent = pyqtSignal(int) # later figure out this aint it
+        # dumpfilename = pyqtSignal(str) # later figure out this aint it
         # if eval(self.dewk_init()) != 1:
             # return None
         # Ask dewk to open data in date range
         self.open_data_range(datarange) #"2023,5,1,0,0,0,2023,5,29,0,0,0"
-        tot_to_read = eval(f"{self.leftToRead()}")
-        #print(str(tot_to_read))
-        # calculate the number of repetitions required to read all blocks, if all block were the same size
-        tot_blocks = math.ceil(tot_to_read/256)
-        #print(str( tot_blocks))
-        # the last block is the only block with different size, calculates its size
-        # last_block_size = tot_to_read%256 # not used because reading size directly from block headder works
-        #print(str(last_block_size))
+        # Ask dewk the total size of message and it returns int representing bytes quantity
+        tot_to_read = self.leftToRead()
+        # calculate the number of repetitions required to read all blocks
+        # each block is maximum 256 + 7 bytes in size 
+        # the first 5 to 7 bytes carry the block size (last block will most likely not be 256bytes)
+        # and the string " #11 "  for some reason idk ask some ancient wise Hart Scientific engineers (FLuke)
+        if not tot_to_read == None: #TODO proper error handling maybe? who cares?
+            tot_blocks = math.ceil(tot_to_read/256)
+        else:
+            print('fousur')
+            exit()
         
-        filename = f'{datetime.now().strftime("%-y%j%H%M%S")}-dumpfile.loo'
+        # Creates a file with .loo extension that will serve as a place to shit all these bytes into
+        filename = f'{datetime.now().strftime("%y%j%H%M%S")}.loo'
+        # Open the file .loo and begin dumping by iterating for each block calculated 
         with open(filename, 'bw') as dumpfile:
-            # for everybyte in dumpliner:
-                # dumpfile.write(everybyte)
             for block in range(tot_blocks):
-                try:
-                    self.progress = self.progress_counter(tot_blocks, block)
-                    progress_percent.emit(int(self.progress))
-                except:
-                    print("query dumpdewk progress_percent rror.")
-                # ask dewk to write a block of data
+                # Ask dewk to send one block of data
+                # for each repetition of this command dewk will spit out the subsequent block
                 self.nextBlock()
-                # print("blk: ", block)
-                # Read digits at beginning of message before a comma representing block size in bytes
+                # Reads and returns in int digits at beginning of message before the comma in the header representing the block byte amount
                 size = self.captureBlockSize()
-                # print("109: ", size)
-                # Read the rest of the block's header #11
-                self.removeheader()
-                # Read up to data size
+                
+                # Reads the rest of the block's header #11 so that it doesn't ruin the data
+                header = self.removeheader()
+                # Read up to whatever the block size captureBlockSize() found
                 data_block = self.readBlock(size)
-                # print(data_block)
-                # writes data block into file as bytes
-                dumpfile.write(data_block)
+                
+                # writes data block into file as BYTES
+                if data_block is not None:
+                    dumpfile.write(data_block)
                 # for block repeats until all blocks are written
         # Return name of file where data was dumped
-        dumpfilename.emit(filename)
+        #dumpfilename.emit(filename)
         return filename
         
     
-    # def read_x_bytes(total_byte_amount):
-        # byteRead=0
-        # while byteRead <= total_byte_amount:
-            # if total_byte_amount-byteRead <= 256:
-            
-        
     
-    # def readRawData(self, method=1):
-        # dada = self.ser.readline()
-        # #print("JK: ", dada)
-        # pack = []
-        # n11 = False
-        # for line in dada:
-            # # print(line)
-            # # print('\n')
-            # iteration = 0
-            # for e in line:
-                
-                # if (chr(e) != "," and not n11):
-                    # pack.append(chr(e))
-                    # iteration += 1
-                # elif (chr(e) == ',' and not n11):
-                    # packsize = int(''.join(pack))
-                    # #packsize = int(packsize.strip())
-                    # pack=[]
-                    # iteration += 1
-                    # n11 = True
-                # elif(iteration<len(str(packsize))+4): ##skips "#11"
-                    # iteration += 1
-                # elif(iteration>=len(str(packsize))+4):
-                    # pack.append(e)
-        # return pack
-
-    # def readNBytes( self, thismanybytes):
-        # readbytes = self.ser.read()
-        # return readNBytes
 ## TODO fir test of progress bar
 class NoQuery(QObject):
     start_sig = pyqtSignal()
     progress_sig = pyqtSignal(int)
     finish_sig = pyqtSignal()
+    
+    @pyqtSlot()
     def run(self):
         self.start_sig.emit()
         completion = 0
@@ -244,15 +286,14 @@ if __name__ == '__main__':
     
     q=Query()
     
-    fn = q.dumpDewk(input("{yyyy,mm,dd,hh,mm,ss}x2:>"))
+    fn = q.dumpDewk("2024,10,19,0,0,0,2025,10,19,0,0,0")
     print(fn)
-        # try:
-            # print('blksz ', eval(q.captureBlockSize()))
-        # except:
-            # print('exce ', q.captureBlockSize())
-        # q.readBlock();
-        
-        # dd = q.readRawData()
-        # for d in dd:
-            # print(d)
+    
+    
+    # q.open_data_range("2024,10,19,0,0,0,2025,10,19,0,0,0")
+    # q.say('DATA:RECORD:OPEN?\r\n')
+    # rec = q.listen()
+    # print(rec)
     input('>>> ')
+    
+    

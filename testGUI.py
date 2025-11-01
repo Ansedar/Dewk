@@ -235,7 +235,8 @@ class MainWindow(QMainWindow):
     def onBtnActionRestore(self, c):
         print("Restore Backup")
     def about(self):
-        print("about")
+        q=Query()
+        q.dewk_init()
         # TODO: pop up: se
     def help(self):
         print("help")
@@ -249,17 +250,17 @@ class MainWindow(QMainWindow):
         dumpfilename = q.dumpDewk(ss)
         
         if dumpfilename == None:
-            print("err not connected to dewk")
+            print("error, no file was created while downloading data from the Dewk 1620.")
             return None
-        I = Interpreter(dumpfilename)
-        try:
-            if I.checksumOfFile(I.fileToBeSum_checked(dumpfilename)) == 0:
-                self.database.insert_multiple(I.interpret_data())
-                self.database.commit_to_DB()
-            else:
-                print("checksum fail redownload file")
-        except:
-            print("Checksum Failed: data might not be reliable")
+        I = Interpreter(dumpfilename) # create a I obj of Interpreter class
+        #try:
+        if I.checksumOfFile(dumpfilename):
+            self.database.insert_multiple(I.interpret_data())
+            self.database.commit_to_DB()
+        else:
+            print("checksum fail redownload file")
+        # except:
+            # print("Test GUI. Checksum Critical Error: dumpfilename, dewkQuery, or interpreter problem")
         
             
     def viewDBBtn(self, c,):
