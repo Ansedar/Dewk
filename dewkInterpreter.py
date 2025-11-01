@@ -1,6 +1,12 @@
 from PyQt6.QtCore import QDateTime
 from dewkdb import DewkDB
 
+
+def CelsiusToFaren(c):
+    f = (c*9/5)+32
+    return f
+
+
 class Interpreter:
     def __init__(self, data):
 
@@ -55,7 +61,6 @@ class Interpreter:
         
         
 # End init
-
 
     def interpret_header(self): #Returns Instructions
         
@@ -124,8 +129,6 @@ class Interpreter:
                 case _:
                     break
         return instructions
-        
-        
 #collect_measured_data returns [temp,hum,rec_len] from interpret_header / temp and hum readings 
 ##for the total record length
     def collect_measured_data(self, instructions): 
@@ -191,7 +194,7 @@ class Interpreter:
                         #print('ch1_bt: ', ch1_bt) th fuck
                         print(rec_len)
                         rec_len += 1
-                        new_temp=ch1_bt + dec_places_t*self.tci(int.from_bytes(read_byte, 'big'))
+                        new_temp=ch1_bt + dec_places_t*self.twosComplement(int.from_bytes(read_byte, 'big'))
                         #either way this will append all the temperature values into temp for this group of readings same at the bottom for humidity
                         temp.append(round(new_temp, n_dec_places_t ))
                         #print(round(self.CelsiusToFaren(ch1_bt), int(instructions['resolu'].to_bytes(1,'big').hex()[1]) ),",",read_byte.hex(),",")
@@ -202,7 +205,7 @@ class Interpreter:
                         #dddd += dec_places_h*twoscompvalh
                         #print("dddd: ",dddd)
                         #print(twoscompvalh)
-                        new_hum = ch1_bh + dec_places_h*self.tci(int.from_bytes(read_byte, 'big'))
+                        new_hum = ch1_bh + dec_places_h*self.twosComplement(int.from_bytes(read_byte, 'big'))
                         #print("CH1_bh: ", ch1_bh)
                         hum.append(round(new_hum, n_dec_places_h ))
                         #print(twoscompvalh, ' -- ', read_byte, ' :: ', ch1_bh)
@@ -210,7 +213,6 @@ class Interpreter:
                     continue
         ## Barely any clue on how this all works but this returns temp and hum readings for the total duration of the record length 
         return [temp,hum,rec_len]
-
     def DataInterpreter(self):
         instructions = []
         intd_data_dics_block_list = []
@@ -264,7 +266,6 @@ class Interpreter:
                 intd_data_dics_block_list.append(fdata) ######### last poijn
                 d_time+=instructions['interv']
         return intd_data_dics_block_list
-                    
     def header_start(self):
         return self.openFile.read(1)
         
@@ -335,20 +336,15 @@ class Interpreter:
         ts = [undecoded_bytes.decode() for undecoded_bytes in ts]
 
         return ts
-    def twos_comp(hexstr):
-        value = int(hexstr, 16)
-        if value & (1 << (8 - 1)):
-            value -= 1 << 8
-        return value
-    
-    def tci(self,i):
+    def twosComplement(self, i):
+        # Two's complement is a method for representing signed integers in binary,
+        # allowing for straightforward arithmetic operations and efficient storage
+        # of both positive and negative numbers.
+        # twosComplement takes an integer and returns the two's complement of that integer as a signed integer.
         if i & (1 << (8-1)):
             i -= 1<<8
         return i
-    def CelsiusToFaren(self, c):
-        f = (c*9/5)+32
-        return f
-    
+
     def checksumOfFile(self, filename):
         # Hex value FFFF equals to int 65535; HexFFFF = 65535
         
