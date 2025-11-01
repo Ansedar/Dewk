@@ -74,15 +74,17 @@ class Interpreter:
 # other init
         self.openFile = open(data, "br")
         #self.openFileChecksum = open(data, "br")
-        self.file_checksum = 0
+        self.CHECKSUM_ZERO = '0000'
         self.start_datetime = False
         self.collected_data = [[],[]]
         #self.intd_data_dics_block_list = []
         self.ir=[0]*2
-## fist def 
+        
+        
+# End init
 
 
-    def interpret_header(self):
+    def interpret_header(self): #Returns Instructions
         
         instructions = {
             'header' : '',
@@ -135,12 +137,13 @@ class Interpreter:
                     instructions['instru'] = self.three_strings()
                     continue
                 case self.END_HEADER:
-                    # print('End Header')
+                    #print('End Header')
                     # # # # # # # # # # # # # START OF DATA COLLECTION (8F)  # # # # # # # # # # # # 
-                    #self.collect_data()
+                    #self.collect_measured_data()
                     # # # # # # # # # # # # # END OF DATA COLLECTION (8F)  # # # # # # # # # # # # 
-                    #self.interpret_data(dt, recopt, ir)
+                    #self.DataInterpreter(dt, recopt, ir)
                     return instructions
+                    break
                 case self.CHECKSUM: 
                     # # # # # # # # # # # # # ENF OF FILE  # # # # # # # # # # # #      EOF
                     # print("############EOF################")
@@ -148,17 +151,19 @@ class Interpreter:
                     self.openFile.read(1)
                     break
                 case _:
-                    # print("DIDN'T FIND END_HEADER or CHECKSUM")
-                    return None
                     break
-
-
-    def collect_data(self, instructions):
+        return instructions
+        
+        
+#collect_measured_data returns [temp,hum,rec_len] from interpret_header / temp and hum readings 
+##for the total record length
+    def collect_measured_data(self, instructions): 
         # print("collecting data dasssssssssssssssssssssssssss")
         turn = True
         temp = []
         hum = []
         rec_len = 0
+        #calculates decimal places for t temperature and h humidity from instruction['resolu'] hexadecimal data
         dec_places_t = eval('0.'+'0'*(int(instructions['resolu'].to_bytes(1,'big').hex()[1])-1)+'1')
         n_dec_places_t = int(instructions['resolu'].to_bytes(1,'big').hex()[1])
         dec_places_h = eval('0.'+'0'*(int(instructions['resolu'].to_bytes(1,'big').hex()[0])-1)+'1')
@@ -169,26 +174,26 @@ class Interpreter:
             read_byte = self.openFile.read(1)
             match read_byte:
                 case self.START_HEADER:
-                    hs = self.header_start()
-                    # print('New Header ...', hs)
+                    hs = self.header_start() ## reads one byte
+                    print('New Header ...', hs)
                     break
                 case self.CH1_BASE_TEMP:
-                    ch1_bt = self.base()
+                    ch1_bt = self.base() ## reads two bytes
                     # print('ch1_bt: ', ch1_bt)
                     # print(ch1_bt)
                     continue
                 case self.CH1_BASE_HUM:
-                    ch1_bh = self.base()
+                    ch1_bh = self.base() ## reads two bytes
                     #rint('ch1_bh: ', ch1_bh)
                     # print(ch1_bh)
                     continue
                 case self.CH2_BASE_TEMP:
-                    ch2_bt = self.base()
+                    ch2_bt = self.base() ## reads two bytes
                     # print('ch2_bt: ', ch2_bt)
                     
                     continue
                 case self.CH2_BASE_HUM:
-                    ch2_bh = self.base()
+                    ch2_bh = self.base() ## reads two bytes
                     # print('ch2_bh: ', ch2_bh)
                     continue
                 case self.CHECKSUM: 
@@ -196,45 +201,51 @@ class Interpreter:
                     # print("############EOF################")
                     self.openFile.read(1)
                     self.openFile.read(1)
-                    return [temp,hum,rec_len]
+                    
                     break
                 case _:
-                    
-                   # resolution hex val [0] is for hum dec places, reslution hex val [1] is for temperature 
+                    # resolution hex val [0] is for hum dec places, reslution hex val [1] is for temperature 
+                    # Ok seriously though I don't remembe wtf is going on here whats the difference between dec_places and n_dec_places
                     if turn:
+                        print('ch1_bt: ', ch1_bt)
+                        print(rec_len)
                         rec_len += 1
                         new_temp=ch1_bt + dec_places_t*self.tci(int.from_bytes(read_byte, 'big'))
-                        
+                        #either way this will append all the temperature values into temp for this group of readings same at the bottom for humidity
                         temp.append(round(new_temp, n_dec_places_t ))
-                        #print(round(self.c_to_f(ch1_bt), int(instructions['resolu'].to_bytes(1,'big').hex()[1]) ),",",read_byte.hex(),",")
+                        #print(round(self.CelsiusToFaren(ch1_bt), int(instructions['resolu'].to_bytes(1,'big').hex()[1]) ),",",read_byte.hex(),",")
                         turn = False
                         
                     else:
-                        twoscompvalh = self.tci(int.from_bytes(read_byte, 'big'))
+                       
                         #dddd += dec_places_h*twoscompvalh
                         #print("dddd: ",dddd)
                         #print(twoscompvalh)
-                        new_hum = ch1_bh + dec_places_h*twoscompvalh
+                        new_hum = ch1_bh + dec_places_h*self.tci(int.from_bytes(read_byte, 'big'))
                         #print("CH1_bh: ", ch1_bh)
                         hum.append(round(new_hum, n_dec_places_h ))
                         #print(twoscompvalh, ' -- ', read_byte, ' :: ', ch1_bh)
                         turn = True
+                    break
+        ## Barely any clue on how this all works but this returns temp and hum readings for the total duration of the record length 
         return [temp,hum,rec_len]
 
-    def interpret_data(self):
+    def DataInterpreter(self):
         instructions = []
         intd_data_dics_block_list = []
         while True:
-            instructions = self.interpret_header() ## Header gives instructions to interpret data properly
+             ## Header gives instructions to interpret data properly interpret_header 
+             ## Sorts the instrutions into a dictionary
+            instructions = self.interpret_header()
             if instructions == None:
                 print("no instructions")
                 break
             date_start = instructions['dattim']
-            data = self.collect_data(instructions) ## Data is collected using collect_data()
-            if data == None:
-                print('data brokn')
-                break
+            ## collect_measured_data takes the infromation from the instruction dictionary and calculates temp,hum and record length
+            data = self.collect_measured_data(instructions) ## Data is collected using collect_measured_data()
+                
             if data[0] == [] or data[1] == [] or data[2] == 0:
+                print(data)
                 print("no more d, Interpreter 235")
                 break
             day = date_start.date()
@@ -243,6 +254,7 @@ class Interpreter:
             #print(instructions['alarms'])
             
             # ########################### KEEP ####################################
+            ## [temp, hum, rec_len]  
             for d in range(data[2]):
                 # print(day.toString("yyMMdd "), time.addSecs(d_time).toString("hhmm "), "t: ", data[0][d], "h: ", data[1][d])
                 # #600:  self.TIME_INTERVAL_LIST[self.ir[0]]
@@ -272,7 +284,7 @@ class Interpreter:
                 d_time+=instructions['interv']
         return intd_data_dics_block_list
             
-    def interpret_data_to_db(self, dbname=None):
+    def DataInterpreter_to_db(self, dbname=None):
         instructions = [0]
         if dbname == None:
             db = DewkDB()
@@ -283,7 +295,7 @@ class Interpreter:
             if instructions == None:
                 break
             date_start = instructions['dattim']
-            data = self.collect_data(instructions)
+            data = self.collect_measured_data(instructions)
             if data == None:
                 print('data brokn')
                 break
@@ -322,7 +334,7 @@ class Interpreter:
             # #600:  self.TIME_INTERVAL_LIST[self.ir[0]]
             # self.start_datetime.time().addSecs(600)
 # date_time 
-    def interpret_data_multiple_db(self):
+    def DataInterpreter_multiple_db(self):
         instructions = [0]
         if dbname == None:
             db = DewkDB()
@@ -369,23 +381,28 @@ class Interpreter:
                     
     def header_start(self):
         return self.openFile.read(1)
-    
+        
+        # Opens the file and reads and returns rec opts
     def recording_option(self):
         ro = self.openFile.read(1)
         return ro
-    
+        
+        # Opens the file and reads and returns base value for data interpretation
     def base(self):
+        # collect base of data and returns int
         b = [b'']*2
         b[0] = int.from_bytes(self.openFile.read(1), 'big')
         b[1] = int.from_bytes(self.openFile.read(1), 'big')
         n = f'{b[0]}.{b[1]}'
+        print(type(eval(n)))
+        return eval(n)        
         
-        return eval(n)
-        
+        # Opens the file and reads and returns alarm settings of dewk
     def alarm_settings(self):
         b = self.openFile.read(28)
         return b
-    
+        
+        # # Opens the file and reads and returns dict of date & time
     def date_time(self):
         d_t = self.openFile.read(6)
         ymdhms={
@@ -399,7 +416,9 @@ class Interpreter:
         for n, t in enumerate(ymdhms):
             ymdhms[t]+=d_t[n]
         return ymdhms
-        ## b'\x12' hum = .x temp = .xx
+        
+        # Opens the file and reads and returns the interval resolution settings of dewk
+        ##  for eg. b'\x12' hum = .x temp = .xx
     def interval_resolution(self):
         self.ir = [0]*2
         self.ir[0] = int.from_bytes(self.openFile.read(1), 'big')
@@ -407,6 +426,7 @@ class Interpreter:
         # print('IR: ', self.ir)
         return self.ir
         
+        # Opens the file and reads and return 3 strings 
     def three_strings(self):
         string_number = 0
         three_strings = [b'']*3
@@ -426,17 +446,7 @@ class Interpreter:
 
                     three_strings[string_number] +=b
         return three_strings
-        # cofirms if checksums
-    def checksum(self, file_checksum):
-        first_byte = self.openFile.read(1)
-        second_byte = self.openFile.read(1)
-        ## bytes switch order
-        checksumcheck = hex(file_checksum+int.from_bytes(second_byte+first_byte,'big'))[3:]
-        print(file_checksum, '+', second_byte, first_byte, '=',checksumcheck)
-        if checksumcheck == 0:
-            return True
-        else:
-            return False
+    
     def twos_comp(hexstr):
         value = int(hexstr, 16)
         if value & (1 << (8 - 1)):
@@ -447,90 +457,92 @@ class Interpreter:
         if i & (1 << (8-1)):
             i -= 1<<8
         return i
-    def c_to_f(self, c):
+    def CelsiusToFaren(self, c):
         f = (c*9/5)+32
         return f
         
-    def checksumAdder(tba):
-        if type(tba) == type(0):
-            self.file_checksum += tba
-        elif type(tba) == type(b'b'):
-            self.file_checksum += int.from_bytes(tba)
-        else:
-            print("checksum adder type not found")
-        return self.file_checksum
+    # def checksumAdder(tba):
+        # if type(tba) == type(0):
+            # self.file_checksum += tba
+        # elif type(tba) == type(b'b'):
+            # self.file_checksum += int.from_bytes(tba)
+        # else:
+            # print("checksum adder type not found")
+        # return self.file_checksum
+    ## Merged with ChecksumOfFile()
+    # def fileToBeSum_checked(self, filename):
+        # with open(filename, "br") as f:
+            # openFileChecksum = f.read(-1)
+        # print(len(openFileChecksum), "dewkInterp read-1 filetobesumchecked")
+        # return openFileChecksum
     
-    def fileToBeSum_checked(self, filename):
-        with open(filename, "br") as f:
-            openFileChecksum = f.read(-1)
-        # print(len(openFileChecksum), "filetobesumchecked")
-        return openFileChecksum
-    
-    def checksumOfFile(self, open_file_checksum): # GOOD for checkingsum ## b
-        # # sum = 0
-        # # while True:
-            # # by = b.read(1)
-            # # if by == b'':
-                # # try:
-                    # # return int(hex(check+sum)[3:])
-                # # except:
-                    # # return hex(check+sum)[3:]
-                # # break
-            
-            # # match by:
-                # # case self.CHECKSUM:
-                    # # sum += by[0]
-                    # # sum %= 65536
-                    # # b1 = b.read(1)
-                    # # b2 = b.read(1)
-                    # # check = int.from_bytes(b2+b1,'big')
-                    # # #print(check)
-                # # case _:
-                    # # sum += by[0]
-        # all = open_file_checksum.read(-1) # read all
-        # print("open_file_checksum len:", len(open_file_checksum), open_file_checksum)
-        tbc=open_file_checksum[:-2] # get all bytes except last two
+    def checksumOfFile(self, filename): # GOOD for checkingsum ## b
+        # Hex value FFFF equals to int 65535
+        HexFFFF = 65535
         
+        # Get the .loo file to check if data is intact
+        with open(filename, "br") as f:
+            open_file_checksum = f.read(-1)
+        print(len(open_file_checksum), "dewkInterp read-1 filetobesumchecked")
+        
+        
+        databytes=open_file_checksum[:-2] # get all bytes except last two
         checksum = open_file_checksum[-2:] # get last two bytes (checksum values)
-        # print("CHCKSUM: ", open_file_checksum[-2:])
-        tbcsum = 0
-        for i in tbc:
-            tbcsum += i
-        # print("cheecky::",checksum)
-        check = int.from_bytes(checksum[1].to_bytes(1,'big')+checksum[0].to_bytes(1,'big'))
-        # print('sum :', tbcsum%65536, ' check: ', check)#.to_bytes(1,'big').hex()
-        try:
-            ret = int(hex(tbcsum%65536+check)[3:])
-            print("checksum return int: ", ret)
-            return ret
-        except:
-            ret = hex(tbcsum%65536+check)[3:]
-            print("checksum return hex: ", ret)
-            return ret
+        
+        # SUM of all the bytes in the file (exept checksum bytes)
+        databytessum = 0
+        for i in databytes:
+            databytessum += i
+            
+         # SUM of Checksum bytes for eg if file ends aabb final number will be int of bbaa
+        firstChecksumByte = checksum.hex()[:2] # Str of first 2 hex characters 
+        secondChecksumByte = checksum.hex()[2:] # Str of last 2 .............
+        # prefix second byte of hex to first
+        secPlusFir = secondChecksumByte+firstChecksumByte # Str
+        #convert the swapped hex bytes to int
+        cssf = int(secPlusFir, 16) # Int
+        # sum the swapped bytes int value to sum of rest of file's hex bytes 
+        # then convert the sum to hex value and clip the last 4 characters
+        # the sum will always end with 4 zeros if all the data is intact
+        checkSumResult = hex(cssf+databytessum)[-4:]
+        # print(open_file_checksum[-3:])
+        # print(firstChecksumByte)
+        # print(secondChecksumByte)
+        # print(checkSumResult)
+        if checkSumResult == self.CHECKSUM_ZERO:
+            print('Checksum Good')
+            return True
+        else:
+            print('Checksum Bad')
+            return False
 
 if __name__ == '__main__':
 
-    datafile = "./dumpfile.loo"
+    #datafile = "./dumpfile.loo"
+    datafile = "./25292222302.loo" # This the big one
 
     I = Interpreter(datafile)
     db = DewkDB()
+    if I.checksumOfFile(datafile):
+        print('goo')
+    interpreted_data_blocks = I.DataInterpreter()
+    print(interpreted_data_blocks)
     
-    interpreted_data_blocks = I.interpret_data()
-    #print(len(interpreted_data_blocks))
-    
-    ## usigng I.interpret_data()
+    ## usigng I.DataInterpreter()
     # for nth in range(len(interpreted_data_blocks)):
         # for k in interpreted_data_blocks[nth].keys():
             # print("K: ", k,":::",interpreted_data_blocks[nth][k])
     # for nth in range(len(interpreted_data_blocks)):
         # for k in interpreted_data_blocks[nth].keys():
             # print("K: ", k,":::",interpreted_data_blocks[nth][k])
-    db.insert_multiple(interpreted_data_blocks)
+    # db.insert_multiple(interpreted_data_blocks)
+    
+    
     
     # checksum really works
     # try:
         # if I.checksumOfFile(I.fileToBeSum_checked(data)) == 0:  ## I.file to be sum-checked(filename)
-            # I.interpret_data_to_db()
+            # I.DataInterpreter_to_db()
         # else:
             # print("checksum fail redownload file")
     # except:

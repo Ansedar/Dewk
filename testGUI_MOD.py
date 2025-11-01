@@ -23,22 +23,23 @@ class MainWindow(QMainWindow):
         self.setupUI()
         self.init_statusbar()
         self.dumpfilename = None
+        
 ######################################################################################################
     def setupUI(self):
         self.setWindowTitle("The Dewk's Data Base Manager MOD")
         ## PROGRESS BAR
-        self.progress =  QProgressBar(self)
-        self.progress.setGeometry(200, 80, 250, 20)
+        #self.progress =  QProgressBar(self)
+        #self.progress.setGeometry(200, 80, 250, 20)
         ## STATUS BAR
         self.statusBar().showMessage(str("Ready"))
         #self.setStatusBar()
-        stylesheet = (
-            
-            "left_side_layout{color:lime;background-color:#333}"
-        )
+        # stylesheet = (
+            # "left_side_layout{color:lime;background-color:#333}"
+        # )
         
         ##      RFD
         retrieveData_btn = QPushButton("&Retrieve from Dewk")
+        retrieveData_btn.setToolTip('retrieveData_btn -> retrieveData()')
         retrieveData_btn.clicked.connect(self.retrieveData)
         ##      VDB
         view_db_btn = QPushButton("View from &DB")
@@ -57,7 +58,7 @@ class MainWindow(QMainWindow):
         self.date_widget_stop.setDisplayFormat("dd MMM yyyy hh:mm")
         self.date_widget_stop.setMaximumWidth(140) ## ok
         self.date_widget_stop.setMinimumWidth(140) ## ok
-        ##    FC       F to C
+        ##    CF °C TO °F
         FC_btn = QPushButton("Farenheit")
         FC_btn.setCheckable(True)
         FC_btn.setMaximumWidth(140)
@@ -201,44 +202,15 @@ class MainWindow(QMainWindow):
     def init_statusbar(self):
         self.progress_bar =  QProgressBar()
         self.progress_bar.setGeometry(0, 0, 10, 15)
-        self.progress_bar.setValue(50) # just hide it
+        #self.progress_bar.setValue(50) # just hide it
         self.statusLabel = QLabel("Ready")
         #self.statusBar().showMessage(str("Ready")) ##  # # # # # status
         self.status = QStatusBar()
         self.status.addWidget( self.statusLabel)
         self.setStatusBar(self.status)
         self.progress_bar.setHidden(True)
-        self.status.addPermanentWidget(self.progress)
+        self.status.addPermanentWidget(self.progress_bar)
 ###################################################################################################### 
-        
-        #self.setStyleSheet(stylesheet)
-        
-        # cols = 6
-        # firstDayCalendar = QCalendarWidget()
-        # lastDayCalendar = QCalendarWidget()
-        # firstDayCalendar.setGridVisible(True)
-        # lastDayCalendar.setGridVisible(True)
-        # firstDayCalendar.activated.connect(self.start_date)
-        # lastDayCalendar.activated.connect(self.stop_date)
-        # firstDayCalendar.setGeometry(0,0,500,500)
-        # maintable = QTableWidget()
-        # maintable.setRowCount(10)
-        # maintable.setColumnCount(cols)
-        # maintable.setHorizontalHeaderLabels(["Date","S/N","Area Code","Temp_1", "Hum_1", "t", "h"])
-        # self.setCentralWidget(maintable)
-        # self.addDockWidget(Qt.LeftDockWidgetArea,firstDayCalendar)
-        #lastDayCalendar.setGeometry(0,501,)
-        
-    # def btn_clicked(self, ched, jet):
-        # self.btn_ched = ched
-        # print('clickd set: ', self.btn_ched, ' ', jet)
-        
-    # def start_date(self, dated):
-        # return dated
-        
-    # def stop_date(self, dated):
-        # return dated
-        
 
     def onBtnActionFileClick(self, c):
         print("click: ", c)
@@ -249,11 +221,13 @@ class MainWindow(QMainWindow):
     def onBtnActionRestore(self, c):
         print("Restore Backup")
     def about(self):
-        print("about")
+        q=Query()
+        q.dewk_init()
         # TODO: pop up: se
     def help(self):
         print("help")
     def progressbar_fill(self, fill):
+        """Change status bar fill amount"""
         print(fill)
         if fill <=0:
             self.progress_bar.setHidden(True)
@@ -267,27 +241,46 @@ class MainWindow(QMainWindow):
         self.query_thread = QThread()
         try:
             query=Query()
-        except:
-            print("no COM")
-            ## TO DO TEST OF PROGRESSBAR 
-            query=NoQuery()
             query.moveToThread(self.query_thread)
-            self.query_thread.started.connect(query.run)
-            query.start_sig.connect(lambda: print("No Query Started"))
+            self.query_thread.started.connect(self.query.run)
+            query.start_sig.connect(lambda: print("Query Started"))
             query.start_sig.connect(lambda: self.retrieveData_btn.setEnabled(False))
             query.progress_sig.connect(self.progressbar_fill)
             query.finish_sig.connect(self.query_thread.deleteLater)
             query.finish_sig.connect(self.query_thread.quit)          
             query.finish_sig.connect(lambda: self.retrieveData_btn.setEnabled(True))
             self.query_thread.start()
-            return 0
-        query.moveToThread(self.query_thread)
-        dateStart = self.date_widget_start.date().toString("yyyy,M,d,0,0,0")
-        dateStop = self.date_widget_stop.date().toString("yyyy,M,d,0,0,0")
-        ss = f"{dateStart},{dateStop}"
-        print(ss)
-        self.query_thread.progress.connect(dump_progress)
-        self.query_thread.dumpfilename.connect(self.dumpfilename)
+            
+            
+            dateStart = self.date_widget_start.date().toString("yyyy,M,d,0,0,0")
+            dateStop = self.date_widget_stop.date().toString("yyyy,M,d,0,0,0")
+            ss = f"{dateStart},{dateStop}"
+            print(ss)
+            self.query_thread.progress.connect(dump_progress)
+            self.query_thread.dumpfilename.connect(self.dumpfilename)
+        except:
+            self.dumpfilename = None
+            print("no COM")
+            ## TO DO TEST OF PROGRESSBAR  ! ! ! ! !!
+            self.query=NoQuery()
+            self.query.moveToThread(self.query_thread)
+            self.query_thread.started.connect(self.query.run)
+            self.query.start_sig.connect(lambda: print("NoQuery Started"))
+            self.query.start_sig.connect(lambda: self.retrieveData_btn.setEnabled(False))
+            self.query.progress_sig.connect(self.progressbar_fill(dump_progress))
+            self.query.finish_sig.connect(self.query_thread.deleteLater)
+            self.query.finish_sig.connect(self.query_thread.quit)          
+            self.query.finish_sig.connect(lambda: self.retrieveData_btn.setEnabled(True))
+            #self.query.progress_sig(dump_progress)
+            self.query_thread.start()
+            
+            
+            dateStart = self.date_widget_start.date().toString("yyyy,M,d,0,0,0")
+            dateStop = self.date_widget_stop.date().toString("yyyy,M,d,0,0,0")
+            ss = f"{dateStart},{dateStop}"
+            print(ss)
+            
+            
         ## Worker for q.dumpdewk(ss) -> progress_bar  = to q.progress
         try:
             self.query_thread.started.connect(self.query_thread.dumpdewk(ss))
@@ -308,7 +301,7 @@ class MainWindow(QMainWindow):
         except:
             print("Checksum Failed: data might not be reliable")
         
-            
+    ## View data from database from selected date range
     def viewDBBtn(self, c,):
         self.statusBar().showMessage(str("Collecting data from database..."))
         date_start = self.date_widget_start.date().toString("yyyy-MM-dd")
