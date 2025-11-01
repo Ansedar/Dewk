@@ -86,18 +86,16 @@ class Interpreter:
 
     def interpret_header(self): #Returns Instructions
         
-        instructions = {
-            'header' : '',
-            'recopt' : '',
-            'alarms' : '',
-            'dattim' : '',
-            'interv' : 0,
-            'resolu' : 0,
-            'intres' : '',
-            'senone' : '',
-            'sentwo' : '',
-            'instru' : ''
-        }
+        instructions = dict(header=b'',
+                            recopt=b'',
+                            alarms=b'',
+                            dattim=QDateTime(),
+                            interv=0,
+                            resolu=0,
+                            intres=b'',
+                            senone=['']*3,
+                            sentwo=['']*3,
+                            instru=['']*3)
         
         while True:
             code = self.openFile.read(1)
@@ -246,7 +244,7 @@ class Interpreter:
                 
             if data[0] == [] or data[1] == [] or data[2] == 0:
                 print(data)
-                print("no more d, Interpreter 235")
+                print("no more d, interpreter 249")
                 break
             day = date_start.date()
             time = date_start.time()
@@ -429,7 +427,7 @@ class Interpreter:
         # Opens the file and reads and return 3 strings 
     def three_strings(self):
         string_number = 0
-        three_strings = [b'']*3
+        ts = [b'']*3
         while True:
             b = self.openFile.read(1)
             match b:
@@ -444,8 +442,11 @@ class Interpreter:
                 case _:
                     #add to string
 
-                    three_strings[string_number] +=b
-        return three_strings
+                    ts[string_number] += b
+        ## Convert bytes to string
+        ts = [undecoded_bytes.decode() for undecoded_bytes in ts]
+
+        return ts
     
     def twos_comp(hexstr):
         value = int(hexstr, 16)
