@@ -294,7 +294,7 @@ class MainWindow(QMainWindow):
             return None
         I = Interpreter(self.dumpfilename)
         try:
-            if I.checksumOfFile(I.fileToBeSum_checked(self.dumpfilename)) == 0:
+            if I.is_data_intact(I.fileToBeSum_checked(self.dumpfilename)) == 0:
                 self.database.insert_multiple(I.interpret_data())
             else:
                 print("checksum fail redownload file")

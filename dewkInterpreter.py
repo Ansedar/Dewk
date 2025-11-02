@@ -58,9 +58,10 @@ class Interpreter:
         self.collected_data = [[],[]]
         #self.intd_data_dics_block_list = []
         self.ir=[0]*2
-        
-        
 # End init
+
+    def __del__(self):
+        self.openFile.close()
 
     def interpret_header(self): #Returns Instructions
         
@@ -117,7 +118,7 @@ class Interpreter:
                     # # # # # # # # # # # # # START OF DATA COLLECTION (8F)  # # # # # # # # # # # # 
                     #self.collect_measured_data()
                     # # # # # # # # # # # # # END OF DATA COLLECTION (8F)  # # # # # # # # # # # # 
-                    #self.DataInterpreter(dt, recopt, ir)
+                    #self.data_interpreter(dt, recopt, ir)
                     return instructions
 
                 case self.CHECKSUM: 
@@ -137,7 +138,6 @@ class Interpreter:
         ch1_bh = None
         ch2_bt = None
         ch2_bh = None
-
         turn = True
         temp = []
         hum = []
@@ -147,8 +147,6 @@ class Interpreter:
         n_dec_places_t = int(instructions['resolu'].to_bytes(1,'big').hex()[1])
         dec_places_h = eval('0.'+'0'*(int(instructions['resolu'].to_bytes(1,'big').hex()[0])-1)+'1')
         n_dec_places_h =  int(instructions['resolu'].to_bytes(1,'big').hex()[0])
-        #print("DECIMAL PLACE H ",dec_places_h)
-        #dddd = 0
         while True:
             read_byte = self.openFile.read(1)
             match read_byte:
@@ -158,22 +156,15 @@ class Interpreter:
                     break
                 case self.CH1_BASE_TEMP:
                     ch1_bt = self.base  ## reads two bytes
-                    # print('ch1_bt: ', ch1_bt)
-                    # print(ch1_bt)
                     continue
                 case self.CH1_BASE_HUM:
                     ch1_bh = self.base  ## reads two bytes
-                    #rint('ch1_bh: ', ch1_bh)
-                    # print(ch1_bh)
                     continue
                 case self.CH2_BASE_TEMP:
                     ch2_bt = self.base  ## reads two bytes
-                    # print('ch2_bt: ', ch2_bt)
-                    
                     continue
                 case self.CH2_BASE_HUM:
                     ch2_bh = self.base  ## reads two bytes
-                    # print('ch2_bh: ', ch2_bh)
                     continue
                 case self.CHECKSUM: 
                     # # # # # # # # # # # # # ENF OF FILE  # # # # # # # # # # # #      EOF
@@ -185,35 +176,26 @@ class Interpreter:
                     print('dewkInterpreter.py - collect_measured_data: EOF reached and no checksum or othe end found file might be corrupted or not it')
                     break
                 case _:
-                    # resolution hex val [0] is for hum dec places, reslution hex val [1] is for temperature 
-                    # Ok seriously though I don't remembe wtf is going on here whats the difference between dec_places and n_dec_places
+                    # resolution hex val [0] is for hum dec places, reslution hex val [1] is for temperature
                     if ch1_bt is None and ch1_bh is None and ch2_bt is  None and ch2_bh is None:
                         print("No base found, dewkInterpreter Collect measured data")
                         pass
                     if turn:
-                        #print('ch1_bt: ', ch1_bt) th fuck
                         print(rec_len)
                         rec_len += 1
-                        new_temp=ch1_bt + dec_places_t*self.twosComplement(int.from_bytes(read_byte, 'big'))
-                        #either way this will append all the temperature values into temp for this group of readings same at the bottom for humidity
+                        new_temp=ch1_bt + dec_places_t*self.to_signed_integer(int.from_bytes(read_byte, 'big'))
                         temp.append(round(new_temp, n_dec_places_t ))
-                        #print(round(self.CelsiusToFaren(ch1_bt), int(instructions['resolu'].to_bytes(1,'big').hex()[1]) ),",",read_byte.hex(),",")
                         turn = False
                         
                     else:
-                       
-                        #dddd += dec_places_h*twoscompvalh
-                        #print("dddd: ",dddd)
-                        #print(twoscompvalh)
-                        new_hum = ch1_bh + dec_places_h*self.twosComplement(int.from_bytes(read_byte, 'big'))
-                        #print("CH1_bh: ", ch1_bh)
+
+                        new_hum = ch1_bh + dec_places_h*self.to_signed_integer(int.from_bytes(read_byte, 'big'))
                         hum.append(round(new_hum, n_dec_places_h ))
-                        #print(twoscompvalh, ' -- ', read_byte, ' :: ', ch1_bh)
                         turn = True
                     continue
-        ## Barely any clue on how this all works but this returns temp and hum readings for the total duration of the record length 
         return [temp,hum,rec_len]
-    def DataInterpreter(self):
+
+    def data_interpreter(self):
         instructions = []
         intd_data_dics_block_list = []
         while True:
@@ -266,9 +248,10 @@ class Interpreter:
                 intd_data_dics_block_list.append(fdata) ######### last poijn
                 d_time+=instructions['interv']
         return intd_data_dics_block_list
+
+
     def header_start(self):
         return self.openFile.read(1)
-        
         # Opens the file and reads and returns rec opts
     def recording_option(self):
         ro = self.openFile.read(1)
@@ -310,7 +293,6 @@ class Interpreter:
         self.ir = [0]*2
         self.ir[0] = int.from_bytes(self.openFile.read(1), 'big')
         self.ir[1] = int.from_bytes(self.openFile.read(1), 'big')
-        # print('IR: ', self.ir)
         return self.ir
         
         # Opens the file and reads and return 3 strings 
@@ -336,16 +318,16 @@ class Interpreter:
         ts = [undecoded_bytes.decode() for undecoded_bytes in ts]
 
         return ts
-    def twosComplement(self, i):
+    @staticmethod
+    def to_signed_integer(i):
         # Two's complement is a method for representing signed integers in binary,
         # allowing for straightforward arithmetic operations and efficient storage
         # of both positive and negative numbers.
-        # twosComplement takes an integer and returns the two's complement of that integer as a signed integer.
+        # to_signed_integer takes an integer and returns the two's complement of that integer as a signed integer.
         if i & (1 << (8-1)):
             i -= 1<<8
         return i
-
-    def checksumOfFile(self, filename):
+    def is_data_intact(self, filename):
         # Hex value FFFF equals to int 65535; HexFFFF = 65535
         
         # Get the .loo file to check if data is intact
@@ -385,12 +367,12 @@ if __name__ == '__main__':
 
     I = Interpreter(datafile)
     db = DewkDB()
-    if I.checksumOfFile(datafile):
+    if I.is_data_intact(datafile):
         print('goo')
-    interpreted_data_blocks = I.DataInterpreter()
+    interpreted_data_blocks = I.data_interpreter()
     print(interpreted_data_blocks)
     
-    ## usigng I.DataInterpreter()
+    ## usigng I.data_interpreter()
     # for nth in range(len(interpreted_data_blocks)):
         # for k in interpreted_data_blocks[nth].keys():
             # print("K: ", k,":::",interpreted_data_blocks[nth][k])
@@ -403,7 +385,7 @@ if __name__ == '__main__':
     
     # checksum really works
     # try:
-        # if I.checksumOfFile(I.fileToBeSum_checked(data)) == 0:  ## I.file to be sum-checked(filename)
+        # if I.is_data_intact(I.fileToBeSum_checked(data)) == 0:  ## I.file to be sum-checked(filename)
             # I.DataInterpreter_to_db()
         # else:
             # print("checksum fail redownload file")
