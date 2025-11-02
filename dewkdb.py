@@ -51,7 +51,7 @@ class DewkDB:
                 dbcur = dbcon.cursor()
                 dbcur.execute('''CREATE TABLE records (IMod, ISN, IVer, Mod1, SN1, ID1, Mod2, SN2, ID2, Date, Time, S1Temp, S1Humi, S2Temp, S2Humi, RecOpt, Alarms)''')
                 dbcon.commit()
-                return (dbcur, dbcon)
+                return dbcur, dbcon
         self.cur, self.con = start()
         
     def getRowContent(self,mydic):
@@ -144,7 +144,7 @@ class DewkDB:
         
     def commit_to_DB(self):
         self.con.commit()
-        
+    @staticmethod
     def todaysdate():
         return datetime.now().strftime("%Y-%m-%d")
     def getDBFromToDates(self, start, end=todaysdate()):
