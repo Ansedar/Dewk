@@ -14,7 +14,6 @@ from dewkdb import DewkDB
 # interpret data
 # store data in db
 # close and delete file
-##  tesst line
 
 class DecompressToDB:
     def __init__(self, data):
@@ -56,7 +55,23 @@ class DecompressToDB:
         self.B_THRTY_MIN = b'\x0C'
         self.B_ONE_HOUR = b'\x0D'
         self.TIME_INTERVAL_LIST = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600]
-
+        #    data           |   binary interpretation
+        # RECORDING OPTIONS | sensor 1 temp | sensor 1 hum | sensor 2 temp | sensor 2 hum |
+        self. = b'\x01'     #       1               0               0              0
+        self. = b'\x02'
+        self. = b'\x03'
+        self. = b'\x04'
+        self. = b'\x05'
+        self. = b'\x06'
+        self. = b'\x07'
+        self. = b'\x08'
+        self. = b'\x09'
+        self. = b'\x0a'
+        self. = b'\x0b'
+        self. = b'\x0c'
+        self. = b'\x0d'
+        self. = b'\x0e'
+        self. = b'\x0f'
         # INITIAL VARIABLES
         # Keep in mind: the file is opened when an instance of Interpreter is created.
         # this means that each following read from a file will not start from the beginning of the file but from the current position.
