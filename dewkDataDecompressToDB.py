@@ -1,5 +1,3 @@
-from unittest import case
-
 from PyQt6.QtCore import QDateTime
 from dewkdb import DewkDB
 
@@ -16,7 +14,7 @@ from dewkdb import DewkDB
 # close and delete file
 
 class DecompressToDB:
-    def __init__(self, data):
+    def __init__(self, file_path):
         # CONSTANTS
         self.CHECKSUM_ZERO = '0000'
         # MARKER BYTES
@@ -82,38 +80,48 @@ class DecompressToDB:
         self.collected_data = [[], []]
         # self.intd_data_dics_block_list = []
         self.ir = [0] * 2
-
+        self.file_path = file_path
 
 # End init
 
     def __del__(self):
         self.openFile.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if hasattr(self, 'openFile') and self.openFile:
+            self.openFile.close()
+        return False
+    
     def get_header_info(self):
-        header_info = dict( header=b'', # One byte specifying log format version. (Not used)
+        # Init of header_info dictionary contains all the information from the header
+        header_info = dict( 
+                            header=b'', # One byte specifying log format version.
                             recopt=b'', # One byte specifying recording options.
-                            alarms=b'',
-                            dattim=QDateTime(),
-                            interv=0,
-                            resolu=0,
-                            intres=b'',
-                            senone=[''] * 3,
-                            sentwo=[''] * 3,
-                            instru=[''] * 3
+                            alarms=b'', # 28 bytes specifying alarm settings, upper and lower limits for tolerances. (Not a priority)
+                            dattim=QDateTime(), # 6 bytes specifying date and time of the first measurement. !mportant
+                            interv=0, # One byte specifying the interval between measurements.
+                            resolu=0, # One byte specifying the resolution of the data.
+                            senone=[''] * 3, # Three strings specifying the sensor 1 Model, Serial, Nickname (ID).
+                            sentwo=[''] * 3, # Three strings specifying the sensor 2 Model, Serial, Nickname (ID).
+                            instru=[''] * 3  # Three strings specifying the instrument Model, Serial, Firmware Version.
                            )
         while True:
             read_byte = self.openFile.read(1)
             match read_byte:
                 case self.INSTRUMENT_ID:
                     # get instrument id
-                    header_info['instru'] = self.three_strings()
+                    header_info['instru'] = self.openFile_and_read_three_strings()
                     continue
                 case self.SENSOR_1_ID:
                     # get sensor 1 id
-                    header_info['senone'] = self.three_strings()
+                    header_info['senone'] = self.openFile_and_read_three_strings()
                     continue
                 case self.SENSOR_2_ID:
                     # get sensor 2 id
-                    header_info['sentwo'] = self.three_strings()
+                    header_info['sentwo'] = self.openFile_and_read_three_strings()
                     continue
                 case self.RECORDING_OPTION:
                     # get recording option
@@ -121,40 +129,49 @@ class DecompressToDB:
                     continue
                 case self.INTERVAL_RESOLUTION:
                     # get interval and resolution
-                    header_info['interv'] = self.TIME_INTERVAL_LIST[int.from_bytes(self.openFile.read(1), 'big')]
+                    header_info['interv'] = int.from_bytes(self.openFile.read(1), 'big')
                     header_info['resolu'] = int.from_bytes(self.openFile.read(1), 'big')
                     continue
                 case self.DATE_TIME:
                     # get date time
-                    dt = self.date_time()
+                    dt = self.openFile_and_read_date_time()
                     header_info['dattim'] = QDateTime(dt['year'],dt['month'],dt['day'],dt['hour'],dt['minute'],dt['second'])
                     continue
                 case self.ALARM_SETTINGS:
                     # get alarm settings
                     header_info['alarms'] = self.openFile.read(28)
                     continue
+                case self.EOF:
+                    raise EOFError("Unexpected end of file while reading header")
                 case self.END_HEADER:
                     return header_info
-
+#   Used to get started with the first header only.
     def read_header_start(self):
         while True:
             this_byte = self.openFile.read(1)
             if this_byte == self.START_HEADER:
-                self.openFile.read(1)
+                version = self.openFile.read(1)
+                if version != b'\x02':
+                    raise ValueError("Unsupported log format version")
                 return True
             elif this_byte == self.EOF:
-                print('dewkDataDecompressToDB - - EOF')
+                raise EOFError("Unexpected end of file while reading header")
                 return False
             else:
                 continue
-
+#   Main function where the show happens
     def start(self):
         temp = []
         hum = []
         rec_len = 0
+        header_info = None
+        
         # the initial header read
         if self.read_header_start():
             header_info = self.get_header_info()
+        else:
+            raise ValueError("No valid header found")
+        
         while True:
             read_byte = self.openFile.read(1)
             match read_byte:
@@ -162,72 +179,23 @@ class DecompressToDB:
                     header_info = self.get_header_info()
                     continue
                 case self.CH1_BASE_HUM:
-
+                    # TODO: Implement base humidity handling
                     continue
                 case self.CH1_BASE_TEMP:
+                    # TODO: Implement base temperature handling
                     continue
                 case self.CH2_BASE_HUM:
+                    # TODO: Implement base humidity handling
                     continue
                 case self.CH2_BASE_TEMP:
+                    # TODO: Implement base temperature handling
                     continue
                 case self.CHECKSUM:
-                    #write to DB
+                    # Write to DB and exit
+                    # TODO: Implement DB write
                     break
+                case self.EOF:
+                    raise EOFError("Unexpected end of file while reading header")
                 case _:
-                    match rec_len % rec_opts_number:
-                        case 0:
-                            current_rec_opt[] = self.openFile.read(1) mathl;fkds;
-                            break
-                        case 1:
-                            break
-                        case 2:
-                            break
-                        case 3:
-                            break
+                    # TODO: Implement data reading logic
                     continue
-
-    def three_strings(self):
-        string_number = 0
-        ts = [b''] * 3
-        while True:
-            b = self.openFile.read(1)
-            match b:
-                case b'\x00':
-                    if string_number > 1:
-                        break
-                    # save string
-                    # count time
-                    string_number += 1
-                case _:
-                    # add to string
-                    ts[string_number] += b
-        ## Convert bytes to string
-        ts = [undecoded_bytes.decode() for undecoded_bytes in ts]
-        return ts
-
-    def date_time(self):
-        d_t = self.openFile.read(6)
-        ymdhms = {
-            'year': 2000,
-            'month': 0,
-            'day': 0,
-            'hour': 0,
-            'minute': 0,
-            'second': 0
-        }
-        for n, t in enumerate(ymdhms):
-            ymdhms[t] += d_t[n]
-        return ymdhms
-
-    def base(self):
-        # collect new base value for data and returns float value
-        n = f"{
-        int.from_bytes(self.openFile.read(1), 'big')
-        }.{
-        int.from_bytes(self.openFile.read(1), 'big')
-        }"
-        return float(n)
-
-if __name__ == '__main__':
-    dewk = DecompressToDB('C:/Users/sanan/PycharmProjects/PythonProject/dewkData/2023-01-01_00-00-00.dewk')
-    dewk.start()
