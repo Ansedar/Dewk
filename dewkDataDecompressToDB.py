@@ -55,23 +55,24 @@ class DecompressToDB:
         self.B_THRTY_MIN = b'\x0C'
         self.B_ONE_HOUR = b'\x0D'
         self.TIME_INTERVAL_LIST = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600]
-        #    data           |   binary interpretation
+        #    data           | Binary interpretation ( 1 is on, 0 is off ), case \x00 will never be used as it would mean no measurement is taken
         # RECORDING OPTIONS | sensor 1 temp | sensor 1 hum | sensor 2 temp | sensor 2 hum |
-        self. = b'\x01'     #       1               0               0              0
-        self. = b'\x02'
-        self. = b'\x03'
-        self. = b'\x04'
-        self. = b'\x05'
-        self. = b'\x06'
-        self. = b'\x07'
-        self. = b'\x08'
-        self. = b'\x09'
-        self. = b'\x0a'
-        self. = b'\x0b'
-        self. = b'\x0c'
-        self. = b'\x0d'
-        self. = b'\x0e'
-        self. = b'\x0f'
+        self.T1     = b'\x01'#      █1               0               0              0
+        self.H1     = b'\x02'#       0              █1               0              0
+        self.TH1    = b'\x03'#      █1              █1               0              0       1st most likely TBU
+        self.T2     = b'\x04'#       0               0              █1              0
+        self.T1T2   = b'\x05'#      █1               0              █1              0
+        self.H1T2   = b'\x06'#       0              █1              █1              0
+        self.TH1T2  = b'\x07'#      █1              █1              █1              0
+        self.H2     = b'\x08'#       0               0               0             █1
+        self.T1H2   = b'\x09'#      █1               0               0             █1
+        self.H1H2   = b'\x0a'#       0              █1               0             █1
+        self.TH1H2  = b'\x0b'#      █1              █1               0             █1
+        self.TH2    = b'\x0c'#       0               0              █1             █1       2nd most likely TBU
+        self.T1TH2  = b'\x0d'#      █1               0              █1             █1
+        self.H1TH2  = b'\x0e'#       0              █1              █1             █1
+        self.TH1TH2 = b'\x0f'#      █1              █1              █1             █1       3rd most likely TBU
+
         # INITIAL VARIABLES
         # Keep in mind: the file is opened when an instance of Interpreter is created.
         # this means that each following read from a file will not start from the beginning of the file but from the current position.
@@ -88,8 +89,8 @@ class DecompressToDB:
     def __del__(self):
         self.openFile.close()
     def get_header_info(self):
-        header_info = dict( header=b'',
-                            recopt=b'',
+        header_info = dict( header=b'', # One byte specifying log format version. (Not used)
+                            recopt=b'', # One byte specifying recording options.
                             alarms=b'',
                             dattim=QDateTime(),
                             interv=0,
