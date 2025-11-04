@@ -217,14 +217,10 @@ class Interpreter:
             time = date_start.time()
             d_time = time.second()
             #print(instructions['alarms'])
-            
-            # ########################### KEEP ####################################
-            ## [temp, hum, rec_len]  
+            ## data[  0    1      2]
+            ## data[temp, hum, rec_len]
             for d in range(data[2]):
-                # print(day.toString("yyMMdd "), time.addSecs(d_time).toString("hhmm "), "t: ", data[0][d], "h: ", data[1][d])
-                # #600:  self.TIME_INTERVAL_LIST[self.ir[0]]
-                # d_time+=instructions['interv']
-            # ########################### KEEP ####################################
+
                 fdata = {
                     'IMod':instructions['instru'][0],#.decode(),
                     'ISN':instructions['instru'][1],#.decode(),
