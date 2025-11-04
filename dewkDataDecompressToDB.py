@@ -222,11 +222,12 @@ class DecompressToDB:
                     # Calculates temperature measurement by taking the base value (eg. 24.13) and adding a signed integer value
                     # multiplied with the (float) resolution (eg. -12 * 0.01= -0.12) resulting in a new float temperature value
                     # (eg. 24.13 + (-0.12) = 24.01).
-                    ch1_new_tmp = self.base() + dec_places_t * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
+                    ch1_new_tmp = self.base() + dec_places_t * self.to_signed_integer(int.from_bytes(read_byte, 'big')
                     temp.append(round(new_temp, n_dec_places_t))
                     continue
                 case self.CH1_BASE_HUM:
                     # TODO: Implement base humidity handling
+                    # TODO replace all instances of self.to_signed_integer with int.from_bytes(read_byte, byteorder='big', signed=True) and remove method "to_signed_integer"
                     ch1_new_hum = self.base()
                     new_hum = ch1_new_hum + dec_places_h * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
                     hum.append(round(new_hum, n_dec_places_h))
@@ -299,7 +300,7 @@ class DecompressToDB:
         return float(n)
 
     @staticmethod
-    def to_signed_integer(value: int) -> int:
+    def to_signed_integer(self, v alue: int) -> int:
         """
             Convert an unsigned integer to its signed equivalent using two's complement representation.
 
