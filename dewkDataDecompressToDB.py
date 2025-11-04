@@ -75,7 +75,7 @@ class DecompressToDB:
         # INITIAL VARIABLES
         # Keep in mind: the file is opened when an instance of Interpreter is created.
         # this means that each following read from a file will not start from the beginning of the file but from the current position.
-        self.openFile = open(data, "br")
+        self.openFile = open(file_path, "br")
 
         self.start_datetime = False
         self.collected_data = [[], []]
@@ -95,7 +95,7 @@ class DecompressToDB:
         if hasattr(self, 'openFile') and self.openFile:
             self.openFile.close()
         return False
-    
+    # get_header_info function will be used each time a new header is found while reading the dump file.
     def get_header_info(self):
         # Init of header_info dictionary contains all the information from the header
         header_info = dict( 
@@ -162,97 +162,21 @@ class DecompressToDB:
                 return True
             elif this_byte == self.EOF:
                 raise EOFError("Unexpected end of file while reading header")
-                return False
+                #return False
             else:
                 continue
-    # collect new base value for data and returns float value
     def base(self):
+        #   collect new base value for data and returns float value
+        #   Reads the base value for data from the file, which is used to interpret data by
+        #   providing a point of reference for temperature and humidity to add or subtract
+        #   from using 16-bit signed integers. (Hint: Use self.to_signed_integer static method)
         n = f"{
         int.from_bytes(self.openFile.read(1), 'big')
         }.{
         int.from_bytes(self.openFile.read(1), 'big')
         }"
         return float(n)
-    @staticmethod
-    def to_signed_integer(i):
-        # Two's complement is a method for representing signed integers in binary,
-        # allowing for straightforward arithmetic operations and efficient storage
-        # of both positive and negative numbers.
-        # to_signed_integer takes an integer and returns the two's complement of that integer as a signed integer.
-        if i & (1 << (8 - 1)):
-            i -= 1 << 8
-        return i
-#   Main function where the show happens
-    def start(self):
-        temp = []
-        hum = []
-        rec_len = 0
-        header_info = None
-        # the initial header read
-        if self.read_header_start():
-            header_info = self.get_header_info()
-        else:
-            raise ValueError("No valid header found")
-        ######################################
-        ch1_new_tmp = None
-        ch1_new_hum = None
-        ch2_new_temp = None
-        ch2_new_hum = None
-        turn = True
-        temp = []
-        hum = []
-        rec_len = 0
-        # calculates decimal places for t temperature and h humidity from header_info which
-        # provides the number of decimal places for temperature and humidity as an integer.
-        # dec_places_t results in a float number that is a negative power of base 10 (eg. 0.01)
-        dec_places_t = 10 ** - header_info['tmp_res']
-        # dec_places_h results to a float that represents the number of decimal places for humidity
-        dec_places_h = 10 ** - header_info['hum_res']
-        ############################
-
-        
-        while True:
-            read_byte = self.openFile.read(1)
-            match read_byte:
-                case self.START_HEADER:
-                    header_info = self.get_header_info()
-                    continue
-                case self.CH1_BASE_TEMP:
-                    # TODO: Implement base temperature handling
-                    # Calculates temperature measurement by taking the base value (eg. 24.13) and adding a signed integer value
-                    # multiplied with the (float) resolution (eg. -12 * 0.01= -0.12) resulting in a new float temperature value
-                    # (eg. 24.13 + (-0.12) = 24.01).
-                    ch1_new_tmp = self.base() + dec_places_t * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
-                    temp.append(round(new_temp, n_dec_places_t))
-                    continue
-                case self.CH1_BASE_HUM:
-                    # TODO: Implement base humidity handling
-                    ch1_new_hum = self.base()
-                    new_hum = ch1_new_hum + dec_places_h * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
-                    hum.append(round(new_hum, n_dec_places_h))
-                    continue
-                case self.CH2_BASE_TEMP:
-                    # TODO: Implement base temperature handling
-                    current_ch2_base_temp = self.base()
-                    new_temp = ch1_new_tmp + dec_places_t * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
-                    temp.append(round(new_temp, n_dec_places_t))
-                    continue
-                case self.CH2_BASE_HUM:
-                    # TODO: Implement base humidity handling
-                    current_ch2_base_hum = self.base()
-                    new_hum = ch1_new_hum + dec_places_h * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
-                    hum.append(round(new_hum, n_dec_places_h))
-                    continue
-                case self.CHECKSUM:
-                    # Write to DB and exit
-                    # TODO: Implement DB write
-                    break
-                case self.EOF:
-                    raise EOFError("Unexpected end of file while reading header")
-                case _:
-                    # TODO: Implement data reading logic
-                    continue
-#   Self-explanatory function, it returns a list of three strings.
+#   It returns a list of three strings.
     def openFile_and_read_three_strings(self):
         _string_number = 0
         ts = [b''] * 3
@@ -271,7 +195,7 @@ class DecompressToDB:
         ## Convert bytes to string
         ts = [undecoded_bytes.decode() for undecoded_bytes in ts]
         return ts
-#   Self-explanatory function, it returns a dictionary with the date and time.
+#   It returns a dictionary with the date and time.
     def openFile_and_read_date_time(self):
         d_t = self.openFile.read(6)
         ymdhms = {
@@ -285,37 +209,7 @@ class DecompressToDB:
         for n, t in enumerate(ymdhms):
             ymdhms[t] += d_t[n]
         return ymdhms
-#   Reads the base value for data from the file, which is used to interpret data by 
-#   providing a point of reference for temperature and humidity to add or subtract 
-#   from using 16-bit signed integers. (Hint: Use self.to_signed_integer static method) 
-    def base(self):
-        # collect new base value for data and returns float value
-        n = f"{
-        # Reads byte indicating base value for temperature and humidity from file.
-        int.from_bytes(self.openFile.read(1), 'big')
-        }.{
-        int.from_bytes(self.openFile.read(1), 'big')
-        }"
-        return float(n)
 
-    @staticmethod
-    def to_signed_integer(value: int) -> int:
-        """
-            Convert an unsigned integer to its signed equivalent using two's complement representation.
-
-            Args:
-                value: An unsigned integer (8-bit)
-
-            Returns:
-                The signed integer representation (-128 to 127 for 8-bit)
-            """
-        bits = 8
-        sign_bit_mask = 1 << (bits - 1)
-        max_unsigned_value = 1 << bits
-
-        if value & sign_bit_mask:
-            value -= max_unsigned_value
-        return value
     def is_data_intact(self, filename):
         with open(filename, "br") as infile:
             data_blocks = []
@@ -337,6 +231,142 @@ class DecompressToDB:
                         return True
                     else:
                         return False
+
+    #   Main function where the show happens
+    def start(self):
+        reading_opt_enable = dict(
+            ch1t=False,
+            ch1h=False,
+            ch2t=False,
+            ch2h=False
+        )
+        read_turn = dict(
+            ch1t=-1,
+            ch1h=-1,
+            ch2t=-1,
+            ch2h=-1
+        )
+        ch1_new_tmp = None
+        ch1_new_hum = None
+        ch2_new_tmp = None
+        ch2_new_hum = None
+        current_ch1_base_tmp = 0.0
+        current_ch1_base_hum = 0.0
+        current_ch2_base_tmp = 0.0
+        current_ch2_base_hum = 0.0
+        temp1 = []
+        temp2 = []
+        hum1 = []
+        hum2 = []
+        rec_len = 0
+        num_of_read_opts = 0  # needs to be at least 1 max 4 for options ch1 temp & hum and ch2 temp & hum
+        header_info = None
+        # the initial header read
+        if self.read_header_start():
+            header_info = self.get_header_info()
+        else:
+            raise ValueError("No valid header found")
+        ######################################
+        # calculates decimal places for t temperature and h humidity from header_info which
+        # provides the number of decimal places for temperature and humidity as an integer.
+        # dec_places_t results in a float number that is a negative power of base 10 (eg. 0.01)
+        dec_places_t = 10 ** - header_info['tmp_res']
+        # dec_places_h results to a float that represents the number of decimal places for humidity
+        dec_places_h = 10 ** - header_info['hum_res']
+
+        #todo header_info['recopt'] byte to reading_opt_enable dictionary
+        ############################
+        # this code produces a dictionary with the recording options enabled based on the header_info['recopt'] byte
+        # and the number of reading options used for the data.
+        num_of_read_opts = 0
+        for rec_opt in reading_opt_enable:
+            if reading_opt_enable[rec_opt]:
+                read_turn[rec_opt] = num_of_read_opts
+                num_of_read_opts += 1
+
+        while True:
+            read_byte = self.openFile.read(1)
+            match read_byte:
+                case self.START_HEADER:
+                    header_info = self.get_header_info()
+                    continue
+                case self.CH1_BASE_TEMP:
+                    current_ch1_base_tmp = self.base()
+                    continue
+                case self.CH1_BASE_HUM:
+                    current_ch1_base_hum = self.base()
+                    continue
+                case self.CH2_BASE_TEMP:
+                    current_ch2_base_tmp = self.base()
+                    continue
+                case self.CH2_BASE_HUM:
+                    current_ch2_base_hum = self.base()
+                    continue
+                case self.CHECKSUM:
+                    # Write to DB and exit
+                    # TODO: Implement DB write
+                    date_start = header_info['dattim'].date()
+                    time = date_start.time()
+                    d_time = time.second()
+
+                    def ifexist(item):
+                        if item:
+                            return item
+                        else:
+                            return '0'
+
+                    for n in range(rec_len):
+                        fdata = {
+                            'IMod': header_info['instru'][0],  # .decode(),
+                            'ISN': header_info['instru'][1],  # .decode(),
+                            'IVer': header_info['instru'][2],  # .decode(),
+                            'Mod1': header_info['senone'][0],  # .decode(),
+                            'SN1': header_info['senone'][1],  # .decode(),
+                            'ID1': header_info['senone'][2],  # .decode(),
+                            'Mod2': header_info['sentwo'][0],  # .decode(),
+                            'SN2': header_info['sentwo'][1],  # .decode(),
+                            'ID2': header_info['sentwo'][2],  # .decode(),
+                            'Date': header_info['dattim'].date().toString('yyyy-MM-dd'),
+                            'Time': header_info['dattim'].time().addSecs(d_time).toString('hhmm'),
+                            'S1Temp': ifexist(temp1[n]),
+                            'S1Humi': ifexist(hum1[n]),
+                            'S2Temp': ifexist(temp2[n]),
+                            'S2Humi': ifexist(hum2[n]),
+                            'RecOpt': header_info['recopt'].hex(),
+                            'Alarms': header_info['alarms'].hex()
+                        }
+                        d_time += header_info['interv']
+                        # intd_data_dics_block_list.append(fdata)  ######### last poijn
+                        print(fdata)
+
+                case self.EOF:
+                    raise EOFError("Unexpected end of file while reading header")
+                case _:
+                    # TODO: Implement data reading logic
+                    # Calculates temperature measurement by taking the base value (eg. 24.13) and adding a signed integer value
+                    # multiplied with the (float) resolution (eg. -12 * 0.01= -0.12) resulting in a new float temperature value
+                    # (eg. 24.13 + (-0.12) = 24.01).
+
+                    if rec_len % num_of_read_opts == read_turn['ch1t'] and reading_opt_enable['ch1t']:
+                        ch1_new_tmp = current_ch1_base_tmp + dec_places_t * int.from_bytes(read_byte, byteorder='big',
+                                                                                           signed=True)
+                        temp1.append(round(ch1_new_tmp, header_info['tmp_res']))
+                    elif rec_len % num_of_read_opts == read_turn['ch1h'] and reading_opt_enable['ch1h']:
+                        ch1_new_hum = current_ch1_base_hum + dec_places_h * int.from_bytes(read_byte, byteorder='big',
+                                                                                           signed=True)
+                        hum1.append(round(ch1_new_hum, header_info['hum_res']))
+                    elif rec_len % num_of_read_opts == read_turn['ch2t'] and reading_opt_enable['ch2t']:
+                        ch2_new_tmp = current_ch2_base_tmp + dec_places_t * int.from_bytes(read_byte, byteorder='big',
+                                                                                           signed=True)
+                        temp2.append(round(ch2_new_tmp, header_info['tmp_res']))
+                    elif rec_len % num_of_read_opts == read_turn['ch2h'] and reading_opt_enable['ch2h']:
+                        ch2_new_hum = current_ch2_base_hum + dec_places_t * int.from_bytes(read_byte, byteorder='big',
+                                                                                           signed=True)
+                        hum2.append(round(ch2_new_hum, header_info['hum_res']))
+                    else:
+                        print('idk')
+                    rec_len += 1
+                    continue
 
 
 if __name__ == '__main__':
