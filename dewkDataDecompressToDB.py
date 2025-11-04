@@ -52,6 +52,7 @@ class DecompressToDB:
         self.B_TWENTY_MIN = b'\x0B'
         self.B_THRTY_MIN = b'\x0C'
         self.B_ONE_HOUR = b'\x0D'
+        #                          00 01 02 03  04  05  06  07   08   09   0A   0B    0C    0D
         self.TIME_INTERVAL_LIST = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600]
         #    data           | Binary interpretation ( 1 is on, 0 is off ), case \x00 will never be used as it would mean no measurement is taken
         # RECORDING OPTIONS | sensor 1 temp | sensor 1 hum | sensor 2 temp | sensor 2 hum |
@@ -101,9 +102,10 @@ class DecompressToDB:
                             header=b'', # One byte specifying log format version.
                             recopt=b'', # One byte specifying recording options.
                             alarms=b'', # 28 bytes specifying alarm settings, upper and lower limits for tolerances. (Not a priority)
-                            dattim=QDateTime(), # 6 bytes specifying date and time of the first measurement. !mportant
-                            interv=0, # One byte specifying the interval between measurements.
-                            resolu=0, # One byte specifying the resolution of the data.
+                            dattim=QDateTime(), # 6 bytes specifying the date and time of the first measurement. !mportant
+                            interv=0, # Seconds between measurements. (minimum is 1 second, 0 is not valid)
+                            tmp_res=0, # Number of decimal places for temperature. (Default 2)
+                            hum_res=0, # Number of decimal places for humidity. (Default 1)
                             senone=[''] * 3, # Three strings specifying the sensor 1 Model, Serial, Nickname (ID).
                             sentwo=[''] * 3, # Three strings specifying the sensor 2 Model, Serial, Nickname (ID).
                             instru=[''] * 3  # Three strings specifying the instrument Model, Serial, Firmware Version.
@@ -129,8 +131,12 @@ class DecompressToDB:
                     continue
                 case self.INTERVAL_RESOLUTION:
                     # get interval and resolution
-                    header_info['interv'] = int.from_bytes(self.openFile.read(1), 'big')
-                    header_info['resolu'] = int.from_bytes(self.openFile.read(1), 'big')
+                    header_info['interv'] = self.TIME_INTERVAL_LIST[int.from_bytes(self.openFile.read(1), 'big')]
+                    hum_and_tmp_res = self.openFile.read(1)
+                    # The second hex digit is the resolution for temperature, and the first is the resolution for humidity.
+                    # The resolution is an integer indicating the number of decimal places.
+                    header_info['tmp_res'] = int(hum_and_tmp_res.decode()[1],16)
+                    header_info['hum_res'] = int(hum_and_tmp_res.decode()[0],16)
                     continue
                 case self.DATE_TIME:
                     # get date time
@@ -159,18 +165,51 @@ class DecompressToDB:
                 return False
             else:
                 continue
+    # collect new base value for data and returns float value
+    def base(self):
+        n = f"{
+        int.from_bytes(self.openFile.read(1), 'big')
+        }.{
+        int.from_bytes(self.openFile.read(1), 'big')
+        }"
+        return float(n)
+    @staticmethod
+    def to_signed_integer(i):
+        # Two's complement is a method for representing signed integers in binary,
+        # allowing for straightforward arithmetic operations and efficient storage
+        # of both positive and negative numbers.
+        # to_signed_integer takes an integer and returns the two's complement of that integer as a signed integer.
+        if i & (1 << (8 - 1)):
+            i -= 1 << 8
+        return i
 #   Main function where the show happens
     def start(self):
         temp = []
         hum = []
         rec_len = 0
         header_info = None
-        
         # the initial header read
         if self.read_header_start():
             header_info = self.get_header_info()
         else:
             raise ValueError("No valid header found")
+        ######################################
+        ch1_new_tmp = None
+        ch1_new_hum = None
+        ch2_new_temp = None
+        ch2_new_hum = None
+        turn = True
+        temp = []
+        hum = []
+        rec_len = 0
+        # calculates decimal places for t temperature and h humidity from header_info which
+        # provides the number of decimal places for temperature and humidity as an integer.
+        # dec_places_t results in a float number that is a negative power of base 10 (eg. 0.01)
+        dec_places_t = 10 ** - header_info['tmp_res']
+        # dec_places_h results to a float that represents the number of decimal places for humidity
+        dec_places_h = 10 ** - header_info['hum_res']
+        ############################
+
         
         while True:
             read_byte = self.openFile.read(1)
@@ -178,17 +217,31 @@ class DecompressToDB:
                 case self.START_HEADER:
                     header_info = self.get_header_info()
                     continue
-                case self.CH1_BASE_HUM:
-                    # TODO: Implement base humidity handling
-                    continue
                 case self.CH1_BASE_TEMP:
                     # TODO: Implement base temperature handling
+                    # Calculates temperature measurement by taking the base value (eg. 24.13) and adding a signed integer value
+                    # multiplied with the (float) resolution (eg. -12 * 0.01= -0.12) resulting in a new float temperature value
+                    # (eg. 24.13 + (-0.12) = 24.01).
+                    ch1_new_tmp = self.base() + dec_places_t * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
+                    temp.append(round(new_temp, n_dec_places_t))
                     continue
-                case self.CH2_BASE_HUM:
+                case self.CH1_BASE_HUM:
                     # TODO: Implement base humidity handling
+                    ch1_new_hum = self.base()
+                    new_hum = ch1_new_hum + dec_places_h * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
+                    hum.append(round(new_hum, n_dec_places_h))
                     continue
                 case self.CH2_BASE_TEMP:
                     # TODO: Implement base temperature handling
+                    current_ch2_base_temp = self.base()
+                    new_temp = ch1_new_tmp + dec_places_t * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
+                    temp.append(round(new_temp, n_dec_places_t))
+                    continue
+                case self.CH2_BASE_HUM:
+                    # TODO: Implement base humidity handling
+                    current_ch2_base_hum = self.base()
+                    new_hum = ch1_new_hum + dec_places_h * self.to_signed_integer(int.from_bytes(read_byte, 'big'))
+                    hum.append(round(new_hum, n_dec_places_h))
                     continue
                 case self.CHECKSUM:
                     # Write to DB and exit
@@ -199,3 +252,93 @@ class DecompressToDB:
                 case _:
                     # TODO: Implement data reading logic
                     continue
+#   Self-explanatory function, it returns a list of three strings.
+    def openFile_and_read_three_strings(self):
+        _string_number = 0
+        ts = [b''] * 3
+        while True:
+            b = self.openFile.read(1)
+            match b:
+                case b'\x00':
+                    if _string_number > 1:
+                        break
+                    # save string
+                    # count time
+                    _string_number += 1
+                case _:
+                    # add to string
+                    ts[_string_number] += b
+        ## Convert bytes to string
+        ts = [undecoded_bytes.decode() for undecoded_bytes in ts]
+        return ts
+#   Self-explanatory function, it returns a dictionary with the date and time.
+    def openFile_and_read_date_time(self):
+        d_t = self.openFile.read(6)
+        ymdhms = {
+            'year': 2000,
+            'month': 0,
+            'day': 0,
+            'hour': 0,
+            'minute': 0,
+            'second': 0
+        }
+        for n, t in enumerate(ymdhms):
+            ymdhms[t] += d_t[n]
+        return ymdhms
+#   Reads the base value for data from the file, which is used to interpret data by 
+#   providing a point of reference for temperature and humidity to add or subtract 
+#   from using 16-bit signed integers. (Hint: Use self.to_signed_integer static method) 
+    def base(self):
+        # collect new base value for data and returns float value
+        n = f"{
+        # Reads byte indicating base value for temperature and humidity from file.
+        int.from_bytes(self.openFile.read(1), 'big')
+        }.{
+        int.from_bytes(self.openFile.read(1), 'big')
+        }"
+        return float(n)
+
+    @staticmethod
+    def to_signed_integer(value: int) -> int:
+        """
+            Convert an unsigned integer to its signed equivalent using two's complement representation.
+
+            Args:
+                value: An unsigned integer (8-bit)
+
+            Returns:
+                The signed integer representation (-128 to 127 for 8-bit)
+            """
+        bits = 8
+        sign_bit_mask = 1 << (bits - 1)
+        max_unsigned_value = 1 << bits
+
+        if value & sign_bit_mask:
+            value -= max_unsigned_value
+        return value
+    def is_data_intact(self, filename):
+        with open(filename, "br") as infile:
+            data_blocks = []
+            filesum = ''
+            while True:
+                # Read first byte
+                read_byte = infile.read(1)
+                # Check EOF
+                if read_byte == self.EOF:
+                    break
+                # Add byte to data block list
+                if read_byte != self.CHECKSUM:
+                    data_blocks.append(read_byte)
+                # Calculate checksum and compare with stored checksum
+                else:
+                    filesum = infile.read(4)
+                    checksum = hex(sum(int.from_bytes(x, byteorder='big') for x in data_blocks))[2:].zfill(4)
+                    if checksum.upper() == filesum.decode().upper():
+                        return True
+                    else:
+                        return False
+
+
+if __name__ == '__main__':
+    dewk = DecompressToDB('C:/Users/sanan/PycharmProjects/PythonProject/dewkData/2023-01-01_00-00-00.dewk')
+    dewk.start()
