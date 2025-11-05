@@ -314,26 +314,28 @@ class DecompressToDB:
                         except:
                             return '0'
 # TODO fix this list goes out of range also what's done whit the 4 lists?
-                    for n in range(rec_len):
-                        fdata = {
-                            'IMod': header_info['instru'][0],  # .decode(),
-                            'ISN': header_info['instru'][1],  # .decode(),
-                            'IVer': header_info['instru'][2],  # .decode(),
-                            'Mod1': header_info['senone'][0],  # .decode(),
-                            'SN1': header_info['senone'][1],  # .decode(),
-                            'ID1': header_info['senone'][2],  # .decode(),
-                            'Mod2': header_info['sentwo'][0],  # .decode(),
-                            'SN2': header_info['sentwo'][1],  # .decode(),
-                            'ID2': header_info['sentwo'][2],  # .decode(),
-                            'Date': header_info['dattim'].date().toString('yyyy-MM-dd'),
-                            'Time': header_info['dattim'].time().addSecs(d_time).toString('hhmm'),
-                            'S1Temp': get_value_or_default(temp1[n]),
-                            'S1Humi': get_value_or_default(hum1[n]),
-                            'S2Temp': get_value_or_default(temp2[n]),
-                            'S2Humi': get_value_or_default(hum2[n]),
-                            'RecOpt': header_info['recopt'].hex(),
-                            'Alarms': header_info['alarms'].hex()
-                        }
+
+                    fdata = {
+                        'IMod': header_info['instru'][0],  # .decode(),
+                        'ISN': header_info['instru'][1],  # .decode(),
+                        'IVer': header_info['instru'][2],  # .decode(),
+                        'Mod1': header_info['senone'][0],  # .decode(),
+                        'SN1': header_info['senone'][1],  # .decode(),
+                        'ID1': header_info['senone'][2],  # .decode(),
+                        'Mod2': header_info['sentwo'][0],  # .decode(),
+                        'SN2': header_info['sentwo'][1],  # .decode(),
+                        'ID2': header_info['sentwo'][2],  # .decode(),
+                        'Date': header_info['dattim'].date().toString('yyyy-MM-dd'),
+                        'Time': header_info['dattim'].time().addSecs(d_time).toString('hhmm'),
+                        'S1Temp': get_value_or_default(temp1[n]),
+                        'S1Humi': get_value_or_default(hum1[n]),
+                        'S2Temp': get_value_or_default(temp2[n]),
+                        'S2Humi': get_value_or_default(hum2[n]),
+                        'RecOpt': header_info['recopt'].hex(),
+                        'Alarms': header_info['alarms'].hex()
+                    }
+                    for indexin range(rec_len):
+                        fdata[key] = get_value_or_default()
                         d_time += header_info['interv']
                         # intd_data_dics_block_list.append(fdata)  ######### last poijn
                         print(fdata)
