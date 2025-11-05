@@ -136,13 +136,14 @@ class DecompressToDB:
                     hum_and_tmp_res = self.openFile.read(1)
                     # The second hex digit is the resolution for temperature, and the first is the resolution for humidity.
                     # The resolution is an integer indicating the number of decimal places.
-                    header_info['tmp_res'] = int(hum_and_tmp_res.decode()[1],16)
-                    header_info['hum_res'] = int(hum_and_tmp_res.decode()[0],16)
+                    header_info['tmp_res'] = int(hum_and_tmp_res.hex()[1],16)
+                    header_info['hum_res'] = int(hum_and_tmp_res.hex()[0],16)
                     continue
                 case self.DATE_TIME:
                     # get date time
                     dt = self.openFile_and_read_date_time()
                     header_info['dattim'] = QDateTime(dt['year'],dt['month'],dt['day'],dt['hour'],dt['minute'],dt['second'])
+                    print(header_info['dattim'])
                     continue
                 case self.ALARM_SETTINGS:
                     # get alarm settings
@@ -273,13 +274,11 @@ class DecompressToDB:
         # assigning an ordinal number to each reading option if the bit in the byte corresponding to the
         # positional corresponding order of that option is 1 (true).
         # Refer to table below line 57
-        _ordinal = 0
         recopt_info = ''.join(f'{byte:08b}' for byte in header_info["recopt"])[::-1]
         for i, option in enumerate(read_turn.keys()):
             if recopt_info[i] == '1':
-                read_turn[option] = _ordinal
-                _ordinal += 1
-        del _ordinal
+                read_turn[option] = num_of_read_opts
+                num_of_read_opts += 1
 
         while True:
             read_byte = self.openFile.read(1)
@@ -303,15 +302,18 @@ class DecompressToDB:
                     # Write to DB and exit
                     # TODO: Implement DB write
                     date_start = header_info['dattim'].date()
-                    time = date_start.time()
+                    time = header_info['dattim'].time()
                     d_time = time.second()
 
                     def get_value_or_default(item):
-                        if item:
-                            return item
-                        else:
+                        try:
+                            if item:
+                                return item
+                            else:
+                                return '0'
+                        except:
                             return '0'
-
+# TODO fix this list goes out of range also what's done whit the 4 lists?
                     for n in range(rec_len):
                         fdata = {
                             'IMod': header_info['instru'][0],  # .decode(),
@@ -367,5 +369,5 @@ class DecompressToDB:
 
 
 if __name__ == '__main__':
-    dewk = DecompressToDB('C:/Users/sanan/PycharmProjects/PythonProject/dewkData/2023-01-01_00-00-00.dewk')
+    dewk = DecompressToDB('C:/Users/sanan/PycharmProjects/PythonProject/dewkData/test.loo')
     dewk.start()

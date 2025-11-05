@@ -359,7 +359,7 @@ class Interpreter:
 if __name__ == '__main__':
 
     #datafile = "./dumpfile.loo"
-    datafile = "./25292222302.loo" # This the big one
+    datafile = "./test.loo" # This the big one
 
     I = Interpreter(datafile)
     db = DewkDB()
