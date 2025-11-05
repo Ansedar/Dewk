@@ -54,6 +54,7 @@ class DecompressToDB:
         self.B_ONE_HOUR = b'\x0D'
         #                          00 01 02 03  04  05  06  07   08   09   0A   0B    0C    0D
         self.TIME_INTERVAL_LIST = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600]
+        # Table below used beginning at line 275
         #    data           | Binary interpretation ( 1 is on, 0 is off ), case \x00 will never be used as it would mean no measurement is taken
         # RECORDING OPTIONS | sensor 1 temp | sensor 1 hum | sensor 2 temp | sensor 2 hum |
         self.T1     = b'\x01'#      █1               0               0              0
@@ -234,12 +235,6 @@ class DecompressToDB:
 
     #   Main function where the show happens
     def start(self):
-        reading_opt_enable = dict(
-            ch1t=False,
-            ch1h=False,
-            ch2t=False,
-            ch2h=False
-        )
         read_turn = dict(
             ch1t=-1,
             ch1h=-1,
@@ -274,15 +269,17 @@ class DecompressToDB:
         # dec_places_h results to a float that represents the number of decimal places for humidity
         dec_places_h = 10 ** - header_info['hum_res']
 
-        #todo header_info['recopt'] byte to reading_opt_enable dictionary
-        ############################
-        # this code produces a dictionary with the recording options enabled based on the header_info['recopt'] byte
-        # and the number of reading options used for the data.
-        num_of_read_opts = 0
-        for rec_opt in reading_opt_enable:
-            if reading_opt_enable[rec_opt]:
-                read_turn[rec_opt] = num_of_read_opts
-                num_of_read_opts += 1
+        # This code snippet changes the values in read_turn dictionary based on the header_info['recopt'] byte by
+        # assigning an ordinal number to each reading option if the bit in the byte corresponding to the
+        # positional corresponding order of that option is 1 (true).
+        # Refer to table below line 57
+        _ordinal = 0
+        recopt_info = ''.join(f'{byte:08b}' for byte in header_info["recopt"])[::-1]
+        for i, option in enumerate(read_turn.keys()):
+            if recopt_info[i] == '1':
+                read_turn[option] = _ordinal
+                _ordinal += 1
+        del _ordinal
 
         while True:
             read_byte = self.openFile.read(1)
@@ -309,7 +306,7 @@ class DecompressToDB:
                     time = date_start.time()
                     d_time = time.second()
 
-                    def ifexist(item):
+                    def get_value_or_default(item):
                         if item:
                             return item
                         else:
@@ -328,17 +325,17 @@ class DecompressToDB:
                             'ID2': header_info['sentwo'][2],  # .decode(),
                             'Date': header_info['dattim'].date().toString('yyyy-MM-dd'),
                             'Time': header_info['dattim'].time().addSecs(d_time).toString('hhmm'),
-                            'S1Temp': ifexist(temp1[n]),
-                            'S1Humi': ifexist(hum1[n]),
-                            'S2Temp': ifexist(temp2[n]),
-                            'S2Humi': ifexist(hum2[n]),
+                            'S1Temp': get_value_or_default(temp1[n]),
+                            'S1Humi': get_value_or_default(hum1[n]),
+                            'S2Temp': get_value_or_default(temp2[n]),
+                            'S2Humi': get_value_or_default(hum2[n]),
                             'RecOpt': header_info['recopt'].hex(),
                             'Alarms': header_info['alarms'].hex()
                         }
                         d_time += header_info['interv']
                         # intd_data_dics_block_list.append(fdata)  ######### last poijn
                         print(fdata)
-
+                    del get_value_or_default
                 case self.EOF:
                     raise EOFError("Unexpected end of file while reading header")
                 case _:
@@ -347,19 +344,19 @@ class DecompressToDB:
                     # multiplied with the (float) resolution (eg. -12 * 0.01= -0.12) resulting in a new float temperature value
                     # (eg. 24.13 + (-0.12) = 24.01).
 
-                    if rec_len % num_of_read_opts == read_turn['ch1t'] and reading_opt_enable['ch1t']:
+                    if rec_len % num_of_read_opts == read_turn['ch1t']:
                         ch1_new_tmp = current_ch1_base_tmp + dec_places_t * int.from_bytes(read_byte, byteorder='big',
                                                                                            signed=True)
                         temp1.append(round(ch1_new_tmp, header_info['tmp_res']))
-                    elif rec_len % num_of_read_opts == read_turn['ch1h'] and reading_opt_enable['ch1h']:
+                    elif rec_len % num_of_read_opts == read_turn['ch1h']:
                         ch1_new_hum = current_ch1_base_hum + dec_places_h * int.from_bytes(read_byte, byteorder='big',
                                                                                            signed=True)
                         hum1.append(round(ch1_new_hum, header_info['hum_res']))
-                    elif rec_len % num_of_read_opts == read_turn['ch2t'] and reading_opt_enable['ch2t']:
+                    elif rec_len % num_of_read_opts == read_turn['ch2t']:
                         ch2_new_tmp = current_ch2_base_tmp + dec_places_t * int.from_bytes(read_byte, byteorder='big',
                                                                                            signed=True)
                         temp2.append(round(ch2_new_tmp, header_info['tmp_res']))
-                    elif rec_len % num_of_read_opts == read_turn['ch2h'] and reading_opt_enable['ch2h']:
+                    elif rec_len % num_of_read_opts == read_turn['ch2h']:
                         ch2_new_hum = current_ch2_base_hum + dec_places_t * int.from_bytes(read_byte, byteorder='big',
                                                                                            signed=True)
                         hum2.append(round(ch2_new_hum, header_info['hum_res']))
