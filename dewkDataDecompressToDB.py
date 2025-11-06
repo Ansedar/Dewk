@@ -76,7 +76,7 @@ class DecompressToDB:
         # INITIAL VARIABLES
         # Keep in mind: the file is opened when an instance of Interpreter is created.
         # this means that each following read from a file will not start from the beginning of the file but from the current position.
-        self.openFile = open(file_path, "br")
+        self.openFile = open(file_path, "rb")
 
         self.start_datetime = False
         self.collected_data = [[], []]
@@ -87,7 +87,8 @@ class DecompressToDB:
 # End init
 
     def __del__(self):
-        self.openFile.close()
+        if hasattr(self, 'openFile') and self.openFile:
+            self.openFile.close()
 
     def __enter__(self):
         return self
@@ -105,8 +106,8 @@ class DecompressToDB:
                             alarms=b'', # 28 bytes specifying alarm settings, upper and lower limits for tolerances. (Not a priority)
                             dattim=QDateTime(), # 6 bytes specifying the date and time of the first measurement. !mportant
                             interv=0, # Seconds between measurements. (minimum is 1 second, 0 is not valid)
-                            tmp_res=0, # Number of decimal places for temperature. (Default 2)
-                            hum_res=0, # Number of decimal places for humidity. (Default 1)
+                            tmp_res=-1, # Number of decimal places for temperature. (Default 2)
+                            hum_res=-1, # Number of decimal places for humidity. (Default 1)
                             senone=[''] * 3, # Three strings specifying the sensor 1 Model, Serial, Nickname (ID).
                             sentwo=[''] * 3, # Three strings specifying the sensor 2 Model, Serial, Nickname (ID).
                             instru=[''] * 3  # Three strings specifying the instrument Model, Serial, Firmware Version.
@@ -132,20 +133,24 @@ class DecompressToDB:
                     continue
                 case self.INTERVAL_RESOLUTION:
                     # get interval and resolution
-                    header_info['interv'] = self.TIME_INTERVAL_LIST[int.from_bytes(self.openFile.read(1), 'big')]
+                    interval_byte = self.openFile.read(1)
+                    assert int(interval_byte.hex(),16) <= 13
+                    header_info['interv'] = self.TIME_INTERVAL_LIST[int.from_bytes(interval_byte, byteorder='big')]
                     hum_and_tmp_res = self.openFile.read(1)
                     # The second hex digit is the resolution for temperature, and the first is the resolution for humidity.
                     # The resolution is an integer indicating the number of decimal places.
                     header_info['tmp_res'] = int(hum_and_tmp_res.hex()[1],16)
                     header_info['hum_res'] = int(hum_and_tmp_res.hex()[0],16)
+                    del(interval_byte, hum_and_tmp_res)
                     continue
                 case self.DATE_TIME:
                     # get date time
                     dt = self.openFile_and_read_date_time()
                     header_info['dattim'] = QDateTime(dt['year'],dt['month'],dt['day'],dt['hour'],dt['minute'],dt['second'])
-                    print(header_info['dattim'])
+                    del(dt)
                     continue
                 case self.ALARM_SETTINGS:
+                    # TODO handle and calculate alarm settings
                     # get alarm settings
                     header_info['alarms'] = self.openFile.read(28)
                     continue
@@ -159,7 +164,7 @@ class DecompressToDB:
             this_byte = self.openFile.read(1)
             if this_byte == self.START_HEADER:
                 version = self.openFile.read(1)
-                if version != b'\x02':
+                if not version == b'\x02':
                     raise ValueError("Unsupported log format version")
                 return True
             elif this_byte == self.EOF:
@@ -242,21 +247,22 @@ class DecompressToDB:
             ch2t=-1,
             ch2h=-1
         )
-        ch1_new_tmp = None
-        ch1_new_hum = None
-        ch2_new_tmp = None
-        ch2_new_hum = None
-        current_ch1_base_tmp = 0.0
-        current_ch1_base_hum = 0.0
-        current_ch2_base_tmp = 0.0
-        current_ch2_base_hum = 0.0
-        temp1 = []
-        temp2 = []
-        hum1 = []
-        hum2 = []
+        last_fetched_measurements = dict(
+            ch1t = list(),
+            ch1h = list(),
+            ch2t = list(),
+            ch2h = list()
+        )
+        current_base = dict(
+            ch1t = 0.0,
+            ch1h = 0.0,
+            ch2t = 0.0,
+            ch2h = 0.0
+        )
+
         rec_len = 0
         num_of_read_opts = 0  # needs to be at least 1 max 4 for options ch1 temp & hum and ch2 temp & hum
-        header_info = None
+        # header_info = None
         # the initial header read
         if self.read_header_start():
             header_info = self.get_header_info()
@@ -266,9 +272,17 @@ class DecompressToDB:
         # calculates decimal places for t temperature and h humidity from header_info which
         # provides the number of decimal places for temperature and humidity as an integer.
         # dec_places_t results in a float number that is a negative power of base 10 (eg. 0.01)
-        dec_places_t = 10 ** - header_info['tmp_res']
+        dec_places = dict()
+        if not header_info['tmp_res'] < 0:
+            dec_places["t"] = 10 ** - header_info['tmp_res']
+        else:
+            raise ValueError("No resolution for temperature")
         # dec_places_h results to a float that represents the number of decimal places for humidity
-        dec_places_h = 10 ** - header_info['hum_res']
+        #    dec_places["h"] = 10 ** - header_info['hum_res']
+        if not header_info['hum_res'] < 0:
+            dec_places["h"] = 10 ** - header_info['hum_res']
+        else:
+            raise ValueError("No resolution for humidity")
 
         # This code snippet changes the values in read_turn dictionary based on the header_info['recopt'] byte by
         # assigning an ordinal number to each reading option if the bit in the byte corresponding to the
@@ -279,42 +293,16 @@ class DecompressToDB:
             if recopt_info[i] == '1':
                 read_turn[option] = num_of_read_opts
                 num_of_read_opts += 1
-
+        date_start = header_info['dattim']
+        d_time = date_start.time().second()
         while True:
             read_byte = self.openFile.read(1)
             match read_byte:
+                # if matches header settings will change such as datetime serials and IDs
+                # since each header has it's own data and range it will override the previous header_info thus now
+                # this portion will start adding the header information for each measurement and calculating
+                # the actual datetime for each measurement using header_info['interv']
                 case self.START_HEADER:
-                    header_info = self.get_header_info()
-                    continue
-                case self.CH1_BASE_TEMP:
-                    current_ch1_base_tmp = self.base()
-                    continue
-                case self.CH1_BASE_HUM:
-                    current_ch1_base_hum = self.base()
-                    continue
-                case self.CH2_BASE_TEMP:
-                    current_ch2_base_tmp = self.base()
-                    continue
-                case self.CH2_BASE_HUM:
-                    current_ch2_base_hum = self.base()
-                    continue
-                case self.CHECKSUM:
-                    # Write to DB and exit
-                    # TODO: Implement DB write
-                    date_start = header_info['dattim'].date()
-                    time = header_info['dattim'].time()
-                    d_time = time.second()
-
-                    def get_value_or_default(item):
-                        try:
-                            if item:
-                                return item
-                            else:
-                                return '0'
-                        except:
-                            return '0'
-# TODO fix this list goes out of range also what's done whit the 4 lists?
-
                     fdata = {
                         'IMod': header_info['instru'][0],  # .decode(),
                         'ISN': header_info['instru'][1],  # .decode(),
@@ -325,47 +313,112 @@ class DecompressToDB:
                         'Mod2': header_info['sentwo'][0],  # .decode(),
                         'SN2': header_info['sentwo'][1],  # .decode(),
                         'ID2': header_info['sentwo'][2],  # .decode(),
-                        'Date': header_info['dattim'].date().toString('yyyy-MM-dd'),
-                        'Time': header_info['dattim'].time().addSecs(d_time).toString('hhmm'),
-                        'S1Temp': get_value_or_default(temp1[n]),
-                        'S1Humi': get_value_or_default(hum1[n]),
-                        'S2Temp': get_value_or_default(temp2[n]),
-                        'S2Humi': get_value_or_default(hum2[n]),
+                        'Date': header_info['dattim'],
+                        'Time': header_info['dattim'],
+                        'interval': header_info['interv'],
                         'RecOpt': header_info['recopt'].hex(),
                         'Alarms': header_info['alarms'].hex()
                     }
-                    for indexin range(rec_len):
-                        fdata[key] = get_value_or_default()
+
+                    # this will add the optional 1 to 4 keys containing an array of measurements that
+                    # are related to the header data above
+                    # adds the below keys to the fdata dictionary
+                    # fdata['ch1t']
+                    # fdata['ch1h']
+                    # fdata['ch2t']
+                    # fdata['ch2h']
+                    for key in last_fetched_measurements.keys():
+                        if not last_fetched_measurements[key] == []:
+                            fdata[key] = last_fetched_measurements[key]
+                    # this will organize the data to be written to the DB
+                    # TODO this
+                    n_of_records = int(rec_len / num_of_read_opts)
+                    for r in range(n_of_records):
+                        print(f"{
+                        fdata['SN1']
+                        } {
+                        fdata['Date'].date().toString('yyyy-MM-dd')
+                        } {
+                        fdata['Time'].time().addSecs(d_time).toString('hhmm')
+                        } {
+                        fdata['ch1t'][r]
+                        } {
+                        fdata['ch1h'][r]
+                        }")
                         d_time += header_info['interv']
-                        # intd_data_dics_block_list.append(fdata)  ######### last poijn
-                        print(fdata)
-                    del get_value_or_default
+
+                    # This line will clear the last_fetched_measurements dictionary
+                    last_fetched_measurements = dict(
+                        ch1t = list(),
+                        ch1h = list(),
+                        ch2t = list(),
+                        ch2h = list()
+                    )
+                    # This line will clear the current_base dictionary
+                    current_base = dict(
+                        ch1t = 0.0,
+                        ch1h = 0.0,
+                        ch2t = 0.0,
+                        ch2h = 0.0
+                    )
+                    # This line will fetch new information from the newfound header replacing the old header_info dictionary
+                    rec_len = 0
+                    header_info = self.get_header_info()
+                    continue
+                # outside headers will get any data or change bases
+                case self.CH1_BASE_TEMP:
+                    current_base['ch1t'] = self.base()
+                    continue
+                case self.CH1_BASE_HUM:
+                    current_base['ch1h'] = self.base()
+                    continue
+                case self.CH2_BASE_TEMP:
+                    current_base['ch2t'] = self.base()
+                    continue
+                case self.CH2_BASE_HUM:
+                    current_base['ch2h'] = self.base()
+                    continue
+                # CHECKSUM case will end this process and write all data collected to database
+                # TODO make logic to organize collected data and write to DB
+                case self.CHECKSUM:
+                    # Write fdata to DB and exit
+
+                     # this pretends to be the DB write TODO actual DB logic and write
+                    # from here should exit this class and clear all variables created in this file
+                    break
                 case self.EOF:
                     raise EOFError("Unexpected end of file while reading header")
                 case _:
-                    # TODO: Implement data reading logic
+                    # determines which key to add measurement based on the read_turn dictionary then
                     # Calculates temperature measurement by taking the base value (eg. 24.13) and adding a signed integer value
                     # multiplied with the (float) resolution (eg. -12 * 0.01= -0.12) resulting in a new float temperature value
                     # (eg. 24.13 + (-0.12) = 24.01).
 
                     if rec_len % num_of_read_opts == read_turn['ch1t']:
-                        ch1_new_tmp = current_ch1_base_tmp + dec_places_t * int.from_bytes(read_byte, byteorder='big',
-                                                                                           signed=True)
-                        temp1.append(round(ch1_new_tmp, header_info['tmp_res']))
+                        key = 'ch1t'
                     elif rec_len % num_of_read_opts == read_turn['ch1h']:
-                        ch1_new_hum = current_ch1_base_hum + dec_places_h * int.from_bytes(read_byte, byteorder='big',
-                                                                                           signed=True)
-                        hum1.append(round(ch1_new_hum, header_info['hum_res']))
+                        key = 'ch1h'
                     elif rec_len % num_of_read_opts == read_turn['ch2t']:
-                        ch2_new_tmp = current_ch2_base_tmp + dec_places_t * int.from_bytes(read_byte, byteorder='big',
-                                                                                           signed=True)
-                        temp2.append(round(ch2_new_tmp, header_info['tmp_res']))
+                        key = 'ch2t'
                     elif rec_len % num_of_read_opts == read_turn['ch2h']:
-                        ch2_new_hum = current_ch2_base_hum + dec_places_t * int.from_bytes(read_byte, byteorder='big',
-                                                                                           signed=True)
-                        hum2.append(round(ch2_new_hum, header_info['hum_res']))
+                        key = 'ch2h'
                     else:
-                        print('idk')
+                        print('nah')
+                        continue
+                    # based on the key, add the measurement to the dictionary last_fetched_measurements's list of
+                    # the corresponding key 'ch1t', 'ch1h', 'ch2t', or 'ch2h'.
+                    last_fetched_measurements[key].append(
+                        # Round the result of the calculation to the number of decimal places specified in the header.
+                        round(
+                            # Calculates temperature or humidity as described above
+                            current_base[key] + dec_places[key[-1:]] * int.from_bytes(
+                                read_byte, byteorder='big', signed=True
+                            ),
+                            header_info['tmp_res'] if key[-1:] == 't' else header_info['hum_res']
+                        )
+                    )
+                    #place = int(rec_len / num_of_read_opts)
+                    #print(last_fetched_measurements[key][place])
                     rec_len += 1
                     continue
 

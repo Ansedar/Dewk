@@ -215,7 +215,7 @@ class Interpreter:
                 break
             day = date_start.date()
             time = date_start.time()
-            d_time = time.second()
+            d_time = 0
             #print(instructions['alarms'])
             ## data[  0    1      2]
             ## data[temp, hum, rec_len]
