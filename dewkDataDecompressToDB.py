@@ -133,9 +133,13 @@ class DecompressToDB:
                     continue
                 case self.INTERVAL_RESOLUTION:
                     # get interval and resolution
-                    interval_byte = self.openFile.read(1)
-                    assert int(interval_byte.hex(),16) <= 13
-                    header_info['interv'] = self.TIME_INTERVAL_LIST[int.from_bytes(interval_byte, byteorder='big')]
+                    case
+                    self.INTERVAL_RESOLUTION:
+                    # get interval and resolution
+                    interval_byte = int.from_bytes(self.openFile.read(1), 'big')
+                    if interval_byte >= len(self.TIME_INTERVAL_LIST):
+                        raise ValueError(f"Invalid interval value: {interval_byte}")
+                    header_info['interv'] = self.TIME_INTERVAL_LIST[interval_byte]
                     hum_and_tmp_res = self.openFile.read(1)
                     # The second hex digit is the resolution for temperature, and the first is the resolution for humidity.
                     # The resolution is an integer indicating the number of decimal places.
