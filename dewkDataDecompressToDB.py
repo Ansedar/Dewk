@@ -1,5 +1,5 @@
 from PyQt6.QtCore import QDateTime
-from dewkdb import DewkDB
+#from dewkdb import DewkDB
 
 #open file
 #get first header
@@ -38,24 +38,24 @@ class DecompressToDB:
 
         # RECORDING INTERVALS
 
-        self.B_ONE_SEC = b'\x00'
-        self.B_TWO_SEC = b'\x01'
-        self.B_FIVE_SEC = b'\x02'
-        self.B_TEN_SEC = b'\x03'
-        self.B_FIFTEEN_SEC = b'\x04'
-        self.B_THRTY_SEC = b'\x05'
-        self.B_ONE_MIN = b'\x06'
-        self.B_TWO_MIN = b'\x07'
-        self.B_FIVE_MIN = b'\x08'
-        self.B_TEN_MIN = b'\x09'
-        self.B_FIFTEEN_MIN = b'\x0A'
-        self.B_TWENTY_MIN = b'\x0B'
-        self.B_THRTY_MIN = b'\x0C'
-        self.B_ONE_HOUR = b'\x0D'
+        #self.B_ONE_SEC = b'\x00'
+        #self.B_TWO_SEC = b'\x01'
+        #self.B_FIVE_SEC = b'\x02'
+        #self.B_TEN_SEC = b'\x03'
+        #self.B_FIFTEEN_SEC = b'\x04'
+        #self.B_THIRTY_SEC = b'\x05'
+        #self.B_ONE_MIN = b'\x06'
+        #self.B_TWO_MIN = b'\x07'
+        #self.B_FIVE_MIN = b'\x08'
+        #self.B_TEN_MIN = b'\x09'
+        #self.B_FIFTEEN_MIN = b'\x0A'
+        #self.B_TWENTY_MIN = b'\x0B'
+        #self.B_THIRTY_MIN = b'\x0C'
+        #self.B_ONE_HOUR = b'\x0D'
         #                          00 01 02 03  04  05  06  07   08   09   0A   0B    0C    0D
         self.TIME_INTERVAL_LIST = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600]
         # Table below used beginning at line 275
-        #    data           | Binary interpretation ( 1 is on, 0 is off ), case \x00 will never be used as it would mean no measurement is taken
+        #    data           | Binary interpretation (1 is on, 0 is off), case \x00 will never be used as it would mean no measurement is taken
         # RECORDING OPTIONS | sensor 1 temp | sensor 1 hum | sensor 2 temp | sensor 2 hum |
         self.T1     = b'\x01'#      █1               0               0              0
         self.H1     = b'\x02'#       0              █1               0              0
@@ -117,15 +117,15 @@ class DecompressToDB:
             match read_byte:
                 case self.INSTRUMENT_ID:
                     # get instrument id
-                    header_info['instru'] = self.openFile_and_read_three_strings()
+                    header_info['instru'] = self.open_file_and_read_three_strings()
                     continue
                 case self.SENSOR_1_ID:
                     # get sensor 1 id
-                    header_info['senone'] = self.openFile_and_read_three_strings()
+                    header_info['senone'] = self.open_file_and_read_three_strings()
                     continue
                 case self.SENSOR_2_ID:
                     # get sensor 2 id
-                    header_info['sentwo'] = self.openFile_and_read_three_strings()
+                    header_info['sentwo'] = self.open_file_and_read_three_strings()
                     continue
                 case self.RECORDING_OPTION:
                     # get recording option
@@ -133,13 +133,11 @@ class DecompressToDB:
                     continue
                 case self.INTERVAL_RESOLUTION:
                     # get interval and resolution
-                    case
-                    self.INTERVAL_RESOLUTION:
-                    # get interval and resolution
-                    interval_byte = int.from_bytes(self.openFile.read(1), 'big')
-                    if interval_byte >= len(self.TIME_INTERVAL_LIST):
-                        raise ValueError(f"Invalid interval value: {interval_byte}")
-                    header_info['interv'] = self.TIME_INTERVAL_LIST[interval_byte]
+                    interval_byte = int.from_bytes(self.openFile.read(1), byteorder='big')
+                    if interval_byte < 13:
+                        header_info['interv'] = self.TIME_INTERVAL_LIST[interval_byte]
+                    else:
+                        raise ValueError("Invalid interval")
                     hum_and_tmp_res = self.openFile.read(1)
                     # The second hex digit is the resolution for temperature, and the first is the resolution for humidity.
                     # The resolution is an integer indicating the number of decimal places.
@@ -149,9 +147,9 @@ class DecompressToDB:
                     continue
                 case self.DATE_TIME:
                     # get date time
-                    dt = self.openFile_and_read_date_time()
+                    dt = self.open_file_and_read_date_time()
                     header_info['dattim'] = QDateTime(dt['year'],dt['month'],dt['day'],dt['hour'],dt['minute'],dt['second'])
-                    del(dt)
+                    del dt
                     continue
                 case self.ALARM_SETTINGS:
                     # TODO handle and calculate alarm settings
@@ -188,7 +186,7 @@ class DecompressToDB:
         }"
         return float(n)
 #   It returns a list of three strings.
-    def openFile_and_read_three_strings(self):
+    def open_file_and_read_three_strings(self):
         _string_number = 0
         ts = [b''] * 3
         while True:
@@ -207,7 +205,7 @@ class DecompressToDB:
         ts = [undecoded_bytes.decode() for undecoded_bytes in ts]
         return ts
 #   It returns a dictionary with the date and time.
-    def openFile_and_read_date_time(self):
+    def open_file_and_read_date_time(self):
         d_t = self.openFile.read(6)
         ymdhms = {
             'year': 2000,
@@ -224,14 +222,13 @@ class DecompressToDB:
     def is_data_intact(self, filename):
         with open(filename, "br") as infile:
             data_blocks = []
-            filesum = ''
             while True:
                 # Read first byte
                 read_byte = infile.read(1)
                 # Check EOF
                 if read_byte == self.EOF:
                     break
-                # Add byte to data block list
+                # Add byte to data's list
                 if read_byte != self.CHECKSUM:
                     data_blocks.append(read_byte)
                 # Calculate checksum and compare with stored checksum
@@ -275,7 +272,7 @@ class DecompressToDB:
         ######################################
         # calculates decimal places for t temperature and h humidity from header_info which
         # provides the number of decimal places for temperature and humidity as an integer.
-        # dec_places_t results in a float number that is a negative power of base 10 (eg. 0.01)
+        # dec_places_t results in a float number that is a negative power of base 10 (e.g. 0.01)
         dec_places = dict()
         if not header_info['tmp_res'] < 0:
             dec_places["t"] = 10 ** - header_info['tmp_res']
@@ -291,7 +288,7 @@ class DecompressToDB:
         # This code snippet changes the values in read_turn dictionary based on the header_info['recopt'] byte by
         # assigning an ordinal number to each reading option if the bit in the byte corresponding to the
         # positional corresponding order of that option is 1 (true).
-        # Refer to table below line 57
+        # Refer to the table below line 57
         recopt_info = ''.join(f'{byte:08b}' for byte in header_info["recopt"])[::-1]
         for i, option in enumerate(read_turn.keys()):
             if recopt_info[i] == '1':
@@ -303,7 +300,7 @@ class DecompressToDB:
             read_byte = self.openFile.read(1)
             match read_byte:
                 # if matches header settings will change such as datetime serials and IDs
-                # since each header has it's own data and range it will override the previous header_info thus now
+                # since each header has its own data and range it will override the previous header_info thus now
                 # this portion will start adding the header information for each measurement and calculating
                 # the actual datetime for each measurement using header_info['interv']
                 case self.START_HEADER:
