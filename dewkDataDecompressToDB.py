@@ -55,7 +55,7 @@ class DecompressToDB:
         #                          00 01 02 03  04  05  06  07   08   09   0A   0B    0C    0D
         self.TIME_INTERVAL_LIST = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600]
         # Table below used beginning at line 275
-        #    data           | Binary interpretation (1 is on, 0 is off), case \x00 will never be used as it would mean no measurement is taken
+        #    data           | Binary interpretation ( 1 is on, 0 is off ), case \x00 will never be used as it would mean no measurement is taken
         # RECORDING OPTIONS | sensor 1 temp | sensor 1 hum | sensor 2 temp | sensor 2 hum |
         self.T1     = b'\x01'#      █1               0               0              0
         self.H1     = b'\x02'#       0              █1               0              0
@@ -149,7 +149,7 @@ class DecompressToDB:
                     # get date time
                     dt = self.open_file_and_read_date_time()
                     header_info['dattim'] = QDateTime(dt['year'],dt['month'],dt['day'],dt['hour'],dt['minute'],dt['second'])
-                    del dt
+                    del(dt)
                     continue
                 case self.ALARM_SETTINGS:
                     # TODO handle and calculate alarm settings
