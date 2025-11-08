@@ -11,11 +11,7 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
     def print_data(self):
         for key in self.final_data.keys():
             print(self.final_data[key])
-    def get_data(self):
-        if self.is_job_done:
-            return self.final_data
-        else:
-            raise ValueError("dewkDataDecompress not done yet in Interpreter")
+
     def start(self):
         current_base: dict[str, float]
         header_found = False
@@ -201,4 +197,5 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
 if __name__ == '__main__':
     dewk = Interpreter('C:/Users/sanan/PycharmProjects/PythonProject/dewkData/test.loo')
     dewk.start()
-    dewk.print_data()
+    dewkData = dewk.get_data()
+    print(dewkData)
