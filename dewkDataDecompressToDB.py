@@ -323,7 +323,7 @@ class DecompressToDB:
                     temporary_data_block[key] = temporary_data_lists[key]
         return temporary_data_block
     def expand_data_block(self, temp_data_list, temporary):
-        for meas in temp_data['']:
+        temp_data = temp_data_list + temporary
         return temp_data
 
 
