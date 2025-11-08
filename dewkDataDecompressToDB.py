@@ -123,9 +123,10 @@ class DecompressToDB:
                 case self.START_HEADER:
                     # if a new temporary datablock is available, add it to the final_data dictionary with the date the
                     # matching header begins with as the key
-                    if self.merge_new_data(temporary_data_block, temporary_data_lists):
-                        # add read block to final_data
-                        final_data[temporary_data_block['Date']] = temporary_data_block
+                    # add read block to final_data
+                    if header_found:
+                        final_data[temporary_data_block['Date']] = self.merge_new_data(temporary_data_block,
+                                                                                   temporary_data_lists)
 
                     #  _  _             _
                     # | || |___ __ _ __| |___ _ _
@@ -157,6 +158,7 @@ class DecompressToDB:
                     # the initial header read
                     if self.read_header_version_ok():
                         header_info = self.get_header_info()
+                        header_found = True
                     else:
                         raise ValueError("No valid header found")
                     temporary_data_block = {
@@ -245,9 +247,9 @@ class DecompressToDB:
                     #  \___|_||_\___\__|_\_\|___/\_,_|_|_|_|
                     # if a new temporary datablock is available, add it to the final_data dictionary with the date the
                     # matching header begins with as the key
-                    if self.merge_new_data(temporary_data_block, temporary_data_lists):
+
                         # add read block to final_data
-                        final_data[temporary_data_block['Date']] = temporary_data_block
+                    final_data[temporary_data_block['Date']] = self.merge_new_data(temporary_data_block, temporary_data_lists)
                     # Write temporary_data_block to DB and exit
                      # this pretends to be the DB write TODO actual DB logic and write
                     for key in final_data.keys():
@@ -310,7 +312,8 @@ class DecompressToDB:
                     continue
     def write_to_db(self):
         pass
-    def merge_new_data(self, temporary_data_block, temporary_data_lists):
+    @staticmethod
+    def merge_new_data(temporary_data_block, temporary_data_lists):
         # if a new set of measurements is available, add it to the temporary datablock
         # this step is important because depending on what reading option is used the final_data lists will vary
         # some of the data might not be used so it's not necessary to add it to the final output
