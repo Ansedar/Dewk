@@ -122,9 +122,13 @@ class DecompressToDB:
                 if not temporary_data_lists[key] == []:
                     temporary_data_block[key] = temporary_data_lists[key]
         return temporary_data_block
+
     def get_data(self):
-        #returns unexpanded data
-        return self.final_data
+        if self.is_job_done:
+            return self.final_data
+        else:
+            raise ValueError("dewkDataDecompress not done yet in Interpreter")
+
     @staticmethod
     def expand_data_block(self, temp_data_list, temporary):
         temp_data = temp_data_list + temporary
