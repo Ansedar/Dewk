@@ -1,5 +1,3 @@
-from compression.zstd import finalize_dict
-
 from PyQt6.QtCore import QDateTime
 #from dewkdb import DewkDB
 
@@ -105,6 +103,7 @@ class DecompressToDB:
         return False
     #   Main function where the show happens
     def start(self):
+        header_found = False
         # ____ _____ ____  ____ _____
         # / ___Y__ __Y  _ \/  __Y__ __\
         # |    \ / \ | / \||  \/| / \
@@ -216,20 +215,30 @@ class DecompressToDB:
                     continue
                 # outside headers will get any final_data or change bases
                 case self.CH1_BASE_TEMP:
-                    current_base['ch1t'] = self.base()
+                    if 'current_base' in locals() and header_found:
+                        # noinspection PyUnboundLocalVariable
+                        current_base['ch1t'] = self.base()
                     continue
                 case self.CH1_BASE_HUM:
-                    current_base['ch1h'] = self.base()
+                    if 'current_base' in locals() and header_found:
+                        # noinspection PyUnboundLocalVariable
+                        current_base['ch1h'] = self.base()
                     continue
                 case self.CH2_BASE_TEMP:
-                    current_base['ch2t'] = self.base()
+                    if 'current_base' in locals() and header_found:
+                        # noinspection PyUnboundLocalVariable
+                        current_base['ch2t'] = self.base()
                     continue
                 case self.CH2_BASE_HUM:
-                    current_base['ch2h'] = self.base()
+                    if 'current_base' in locals() and header_found:
+                        # noinspection PyUnboundLocalVariable
+                        current_base['ch2h'] = self.base()
                     continue
                 # CHECKSUM case will end this process and write all final_data collected to database
                 # TODO make logic to organize collected final_data and write to DB
                 case self.CHECKSUM:
+                    if not header_found:
+                        raise ValueError("Checksum found before header")
                     #   ___ _           _    ___
                     #  / __| |_  ___ __| |__/ __|_  _ _ __
                     # | (__| ' \/ -_) _| / /\__ \ || | '  \
@@ -250,6 +259,8 @@ class DecompressToDB:
                 case self.EOF:
                     raise EOFError("Unexpected end of file while reading header")
                 case _:
+                    if not header_found:
+                        raise ValueError("Unexpected byte while looking for header")
                     #  ___       __           _ _
                     # |   \ ___ / _|__ _ _  _| | |_
                     # | |) / -_)  _/ _` | || | |  _|
@@ -260,6 +271,7 @@ class DecompressToDB:
                     # multiplied with the (float) resolution (eg. -12 * 0.01= -0.12) resulting in a new float temperature value
                     # (eg. 24.13 + (-0.12) = 24.01).
                     try:
+                        # noinspection PyUnboundLocalVariable
                         if rec_len % num_of_read_opts == read_turn['ch1t']:
                             key = 'ch1t'
                         elif rec_len % num_of_read_opts == read_turn['ch1h']:
@@ -278,13 +290,16 @@ class DecompressToDB:
                         )
                     # based on the key, add the measurement to the dictionary temporary_data_lists's list of
                     # the corresponding key 'ch1t', 'ch1h', 'ch2t', or 'ch2h'.
+                    # noinspection PyUnboundLocalVariable
                     temporary_data_lists[key].append(
                         # Round the result of the calculation to the number of decimal places specified in the header.
                         round(
                             # Calculates temperature or humidity as described above
+                            # noinspection PyUnboundLocalVariable
                             current_base[key] + dec_places[key[-1:]] * int.from_bytes(
                                 read_byte, byteorder='big', signed=True
                             ),
+                            # noinspection PyUnboundLocalVariable
                             header_info['tmp_res'] if key[-1:] == 't' else header_info['hum_res']
                         )
                     )
@@ -372,7 +387,7 @@ class DecompressToDB:
                     dt = self.open_file_and_read_date_time()
                     header_info['dattim'] = QDateTime(dt['year'], dt['month'], dt['day'], dt['hour'], dt['minute'],
                                                       dt['second'])
-                    del (dt)
+                    del dt
                     continue
                 case self.ALARM_SETTINGS:
                     # TODO handle and calculate alarm settings
