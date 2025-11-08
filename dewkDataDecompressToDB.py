@@ -1,3 +1,5 @@
+from compression.zstd import finalize_dict
+
 from PyQt6.QtCore import QDateTime
 #from dewkdb import DewkDB
 
@@ -12,6 +14,10 @@ from PyQt6.QtCore import QDateTime
 # interpret data
 # store data in db
 # close and delete file
+# DICTIONARY
+#       Block: one block consist of data from header to the end of the data stram that follows it and ends with a new header
+# or checksum.
+#
 
 class DecompressToDB:
     def __init__(self, file_path):
@@ -97,147 +103,6 @@ class DecompressToDB:
         if hasattr(self, 'openFile') and self.openFile:
             self.openFile.close()
         return False
-    # get_header_info function will be used each time a new header is found while reading the dump file.
-    def get_header_info(self):
-        # Init of header_info dictionary contains all the information from the header
-        header_info = dict(
-                            recopt=b'', # One byte specifying recording options.
-                            alarms=b'', # 28 bytes specifying alarm settings, upper and lower limits for tolerances. (Not a priority)
-                            dattim=QDateTime(), # 6 bytes specifying the date and time of the first measurement. !mportant
-                            interv=0, # Seconds between measurements. (minimum is 1 second, 0 is not valid)
-                            tmp_res=-1, # Number of decimal places for temperature. (Default 2)
-                            hum_res=-1, # Number of decimal places for humidity. (Default 1)
-                            senone=[''] * 3, # Three strings specifying the sensor 1 Model, Serial, Nickname (ID).
-                            sentwo=[''] * 3, # Three strings specifying the sensor 2 Model, Serial, Nickname (ID).
-                            instru=[''] * 3  # Three strings specifying the instrument Model, Serial, Firmware Version.
-                           )
-        while True:
-            read_byte = self.openFile.read(1)
-            match read_byte:
-                case self.INSTRUMENT_ID:
-                    # get instrument id
-                    header_info['instru'] = self.open_file_and_read_three_strings()
-                    continue
-                case self.SENSOR_1_ID:
-                    # get sensor 1 id
-                    header_info['senone'] = self.open_file_and_read_three_strings()
-                    continue
-                case self.SENSOR_2_ID:
-                    # get sensor 2 id
-                    header_info['sentwo'] = self.open_file_and_read_three_strings()
-                    continue
-                case self.RECORDING_OPTION:
-                    # get recording option
-                    header_info['recopt'] = self.openFile.read(1)
-                    continue
-                case self.INTERVAL_RESOLUTION:
-                    # get interval and resolution
-                    interval_byte = int.from_bytes(self.openFile.read(1), byteorder='big')
-                    if interval_byte < 13:
-                        header_info['interv'] = self.TIME_INTERVAL_LIST[interval_byte]
-                    else:
-                        raise ValueError("Invalid interval")
-                    hum_and_tmp_res = self.openFile.read(1)
-                    # The second hex digit is the resolution for temperature, and the first is the resolution for humidity.
-                    # The resolution is an integer indicating the number of decimal places.
-                    header_info['tmp_res'] = int(hum_and_tmp_res.hex()[1],16)
-                    header_info['hum_res'] = int(hum_and_tmp_res.hex()[0],16)
-                    del(interval_byte, hum_and_tmp_res)
-                    continue
-                case self.DATE_TIME:
-                    # get date time
-                    dt = self.open_file_and_read_date_time()
-                    header_info['dattim'] = QDateTime(dt['year'],dt['month'],dt['day'],dt['hour'],dt['minute'],dt['second'])
-                    del(dt)
-                    continue
-                case self.ALARM_SETTINGS:
-                    # TODO handle and calculate alarm settings
-                    # get alarm settings
-                    header_info['alarms'] = self.openFile.read(28)
-                    continue
-                case self.EOF:
-                    raise EOFError("Unexpected end of file while reading header")
-                case self.END_HEADER:
-                    return header_info
-#   Used to get started with the first header only.
-    def read_header_version_ok(self):
-        while True:
-            this_byte = self.openFile.read(1)
-            if this_byte == b'\x02':
-                return True
-            elif this_byte == self.EOF:
-                raise EOFError("Unexpected end of file while reading header")
-                #return False
-            elif this_byte:
-                raise ValueError("Unsupported log format version")
-            else:
-                continue
-    def base(self):
-        #   collect new base value for data and returns float value
-        #   Reads the base value for data from the file, which is used to interpret data by
-        #   providing a point of reference for temperature and humidity to add or subtract
-        #   from using 16-bit signed integers. (Hint: Use self.to_signed_integer static method)
-        n = f"{
-        int.from_bytes(self.openFile.read(1), 'big')
-        }.{
-        int.from_bytes(self.openFile.read(1), 'big')
-        }"
-        return float(n)
-#   It returns a list of three strings.
-    def open_file_and_read_three_strings(self):
-        _string_number = 0
-        ts = [b''] * 3
-        while True:
-            b = self.openFile.read(1)
-            match b:
-                case b'\x00':
-                    if _string_number > 1:
-                        break
-                    # save string
-                    # count time
-                    _string_number += 1
-                case _:
-                    # add to string
-                    ts[_string_number] += b
-        ## Convert bytes to string
-        ts = [undecoded_bytes.decode() for undecoded_bytes in ts]
-        return ts
-#   It returns a dictionary with the date and time.
-    def open_file_and_read_date_time(self):
-        d_t = self.openFile.read(6)
-        ymdhms = {
-            'year': 2000,
-            'month': 0,
-            'day': 0,
-            'hour': 0,
-            'minute': 0,
-            'second': 0
-        }
-        for n, t in enumerate(ymdhms):
-            ymdhms[t] += d_t[n]
-        return ymdhms
-
-    def is_data_intact(self, filename):
-        with open(filename, "br") as infile:
-            data_blocks = []
-            while True:
-                # Read first byte
-                read_byte = infile.read(1)
-                # Check EOF
-                if read_byte == self.EOF:
-                    break
-                # Add byte to data's list
-                if read_byte != self.CHECKSUM:
-                    data_blocks.append(read_byte)
-                # Calculate checksum and compare with stored checksum
-                else:
-                    filesum = infile.read(4)
-                    checksum = hex(sum(int.from_bytes(x, byteorder='big') for x in data_blocks))[2:].zfill(4)
-                    if checksum.upper() == filesum.decode().upper():
-                        return True
-                    else:
-                        return False
-
     #   Main function where the show happens
     def start(self):
         # ____ _____ ____  ____ _____
@@ -245,27 +110,23 @@ class DecompressToDB:
         # |    \ / \ | / \||  \/| / \
         # \___ | | | | |-|||    / | |
         # \____/ \_/ \_/ \|\_/\_\ \_/
-        # each header iteration will add a new dictionary to the data, and one time at checksum data[temporary_datablock['date']] = temporary_datablock
-        data = dict() #[header_date: temporary_datablock]
-        temporary_datablock = dict()
+        # each header iteration will add a new dictionary to the final_data, and one time at checksum final_data[temporary_data_block['date']] = temporary_data_block
+        final_data = dict() #[header_date: temporary_data_block]
+        temporary_data_block = dict()
         temporary_data_lists = dict()
         while True:
             read_byte = self.openFile.read(1)
             match read_byte:
                 # if matches header settings will change such as datetime serials and IDs
-                # since each header has its own data and range it will override the previous header_info thus now
+                # since each header has its own final_data and range it will override the previous header_info thus now
                 # this portion will start adding the header information for each measurement and calculating
                 # the actual datetime for each measurement using header_info['interv']
                 case self.START_HEADER:
-                    # if a new set of measurements is available, add it to the temporary datablock
-                    if temporary_data_lists:
-                        for key in temporary_data_lists.keys():
-                            if not temporary_data_lists[key] == []:
-                                temporary_datablock[key] = temporary_data_lists[key]
-                    # if a new temporary datablock is available, add it to the data dictionary with the date the
+                    # if a new temporary datablock is available, add it to the final_data dictionary with the date the
                     # matching header begins with as the key
-                    if temporary_datablock:
-                        data[temporary_datablock['Date']] = temporary_datablock
+                    if self.merge_new_data(temporary_data_block, temporary_data_lists):
+                        # add read block to final_data
+                        final_data[temporary_data_block['Date']] = temporary_data_block
 
                     #  _  _             _
                     # | || |___ __ _ __| |___ _ _
@@ -299,7 +160,7 @@ class DecompressToDB:
                         header_info = self.get_header_info()
                     else:
                         raise ValueError("No valid header found")
-                    temporary_datablock = {
+                    temporary_data_block = {
                         'IMod': header_info['instru'][0],  # .decode(),
                         'ISN': header_info['instru'][1],  # .decode(),
                         'IVer': header_info['instru'][2],  # .decode(),
@@ -337,7 +198,7 @@ class DecompressToDB:
                     # Refer to the table below line 57
                     recopt_info = ''.join(f'{byte:08b}' for byte in header_info["recopt"])[::-1]
                     # recopt_info = header_info['recopt'] -->> "01010101"
-                    for i, option in enumerate(read_turn.keys()):
+                    for i, option in enumerate(read_turn.keys()): # keys = ['ch1t', 'ch1h', 'ch2t', 'ch2h']
                         if recopt_info[i] == '1':
                             read_turn[option] = num_of_read_opts
                             num_of_read_opts += 1
@@ -345,15 +206,15 @@ class DecompressToDB:
 
 
                     # this will add the optional 1 to 4 keys containing an array of measurements that
-                    # are related to the header data above
-                    # adds the below keys to the temporary_datablock dictionary
-                    # temporary_datablock['ch1t']
-                    # temporary_datablock['ch1h']
-                    # temporary_datablock['ch2t']
-                    # temporary_datablock['ch2h']
+                    # are related to the header final_data above
+                    # adds the below keys to the temporary_data_block dictionary
+                    # temporary_data_block['ch1t']
+                    # temporary_data_block['ch1h']
+                    # temporary_data_block['ch2t']
+                    # temporary_data_block['ch2h']
 
                     continue
-                # outside headers will get any data or change bases
+                # outside headers will get any final_data or change bases
                 case self.CH1_BASE_TEMP:
                     current_base['ch1t'] = self.base()
                     continue
@@ -366,21 +227,25 @@ class DecompressToDB:
                 case self.CH2_BASE_HUM:
                     current_base['ch2h'] = self.base()
                     continue
-                # CHECKSUM case will end this process and write all data collected to database
-                # TODO make logic to organize collected data and write to DB
+                # CHECKSUM case will end this process and write all final_data collected to database
+                # TODO make logic to organize collected final_data and write to DB
                 case self.CHECKSUM:
                     #   ___ _           _    ___
                     #  / __| |_  ___ __| |__/ __|_  _ _ __
                     # | (__| ' \/ -_) _| / /\__ \ || | '  \
                     #  \___|_||_\___\__|_\_\|___/\_,_|_|_|_|
-                    # Write temporary_datablock to DB and exit
-                    for key in temporary_data_lists:
-                        if not temporary_data_lists[key] == []:
-                            temporary_datablock[key] = temporary_data_lists[key]
-                    for fdata_key in temporary_datablock:
-                        print(f"{fdata_key}: {temporary_datablock[fdata_key]}")
+                    # if a new temporary datablock is available, add it to the final_data dictionary with the date the
+                    # matching header begins with as the key
+                    if self.merge_new_data(temporary_data_block, temporary_data_lists):
+                        # add read block to final_data
+                        final_data[temporary_data_block['Date']] = temporary_data_block
+                    # Write temporary_data_block to DB and exit
                      # this pretends to be the DB write TODO actual DB logic and write
-                    # from here should exit this class and clear all variables created in this file
+                    for key in final_data.keys():
+                        print(key)
+                    #
+                    # from here should delete temporary dump file used to to interpret data and exit if successful
+
                     break
                 case self.EOF:
                     raise EOFError("Unexpected end of file while reading header")
@@ -394,18 +259,23 @@ class DecompressToDB:
                     # Calculates temperature measurement by taking the base value (eg. 24.13) and adding a signed integer value
                     # multiplied with the (float) resolution (eg. -12 * 0.01= -0.12) resulting in a new float temperature value
                     # (eg. 24.13 + (-0.12) = 24.01).
-
-                    if rec_len % num_of_read_opts == read_turn['ch1t']:
-                        key = 'ch1t'
-                    elif rec_len % num_of_read_opts == read_turn['ch1h']:
-                        key = 'ch1h'
-                    elif rec_len % num_of_read_opts == read_turn['ch2t']:
-                        key = 'ch2t'
-                    elif rec_len % num_of_read_opts == read_turn['ch2h']:
-                        key = 'ch2h'
-                    else:
-                        print('nah')
-                        continue
+                    try:
+                        if rec_len % num_of_read_opts == read_turn['ch1t']:
+                            key = 'ch1t'
+                        elif rec_len % num_of_read_opts == read_turn['ch1h']:
+                            key = 'ch1h'
+                        elif rec_len % num_of_read_opts == read_turn['ch2t']:
+                            key = 'ch2t'
+                        elif rec_len % num_of_read_opts == read_turn['ch2h']:
+                            key = 'ch2h'
+                        else:
+                            print('nah')
+                            continue
+                    except ValueError:
+                        print(
+                            f'Error while reading {self.file_path} record length: {rec_len};'
+                            f' read_turn: {read_turn}; num_of_read_opts: {num_of_read_opts}'
+                        )
                     # based on the key, add the measurement to the dictionary temporary_data_lists's list of
                     # the corresponding key 'ch1t', 'ch1h', 'ch2t', or 'ch2h'.
                     temporary_data_lists[key].append(
@@ -425,9 +295,179 @@ class DecompressToDB:
                     continue
     def write_to_db(self):
         pass
+    def merge_new_data(self, temporary_data_block, temporary_data_lists):
+        # if a new set of measurements is available, add it to the temporary datablock
+        # this step is important because depending on what reading option is used the final_data lists will vary
+        # some of the data might not be used so it's not necessary to add it to the final output
+        if temporary_data_lists:
+            for key in temporary_data_lists.keys():
+                if not temporary_data_lists[key] == []:
+                    temporary_data_block[key] = temporary_data_lists[key]
+        return temporary_data_block
     def expand_data_block(self, temp_data_list, temporary):
         for meas in temp_data['']:
         return temp_data
+
+
+
+########################################################################################################################
+    #   ░███    ░██         ░██              ░██████    ░██████     ░██████   ░███████
+    #  ░██░██   ░██         ░██             ░██   ░██  ░██   ░██   ░██   ░██  ░██   ░██
+    # ░██  ░██  ░██         ░██            ░██        ░██     ░██ ░██     ░██ ░██    ░██
+    # ░█████████ ░██         ░██            ░██  █████ ░██     ░██ ░██     ░██ ░██    ░██    #░██
+    # ░██    ░██ ░██         ░██            ░██     ██ ░██     ░██ ░██     ░██ ░██    ░██
+    # ░██    ░██ ░██         ░██             ░██  ░███  ░██   ░██   ░██   ░██  ░██   ░██
+    # ░██    ░██ ░██████████ ░██████████      ░█████░█   ░██████     ░██████   ░███████      #░██  Down here
+########################################################################################################################
+    # get_header_info function will be used each time a new header is found while reading the dump file.
+    def get_header_info(self):
+        # Init of header_info dictionary contains all the information from the header
+        header_info = dict(
+            recopt=b'',  # One byte specifying recording options.
+            alarms=b'',
+            # 28 bytes specifying alarm settings, upper and lower limits for tolerances. (Not a priority)
+            dattim=QDateTime(),  # 6 bytes specifying the date and time of the first measurement. !mportant
+            interv=0,  # Seconds between measurements. (minimum is 1 second, 0 is not valid)
+            tmp_res=-1,  # Number of decimal places for temperature. (Default 2)
+            hum_res=-1,  # Number of decimal places for humidity. (Default 1)
+            senone=[''] * 3,  # Three strings specifying the sensor 1 Model, Serial, Nickname (ID).
+            sentwo=[''] * 3,  # Three strings specifying the sensor 2 Model, Serial, Nickname (ID).
+            instru=[''] * 3  # Three strings specifying the instrument Model, Serial, Firmware Version.
+        )
+        while True:
+            read_byte = self.openFile.read(1)
+            match read_byte:
+                case self.INSTRUMENT_ID:
+                    # get instrument id
+                    header_info['instru'] = self.open_file_and_read_three_strings()
+                    continue
+                case self.SENSOR_1_ID:
+                    # get sensor 1 id
+                    header_info['senone'] = self.open_file_and_read_three_strings()
+                    continue
+                case self.SENSOR_2_ID:
+                    # get sensor 2 id
+                    header_info['sentwo'] = self.open_file_and_read_three_strings()
+                    continue
+                case self.RECORDING_OPTION:
+                    # get recording option
+                    header_info['recopt'] = self.openFile.read(1)
+                    continue
+                case self.INTERVAL_RESOLUTION:
+                    # get interval and resolution
+                    interval_byte = int.from_bytes(self.openFile.read(1), byteorder='big')
+                    if interval_byte < 13:
+                        header_info['interv'] = self.TIME_INTERVAL_LIST[interval_byte]
+                    else:
+                        raise ValueError("Invalid interval")
+                    hum_and_tmp_res = self.openFile.read(1)
+                    # The second hex digit is the resolution for temperature, and the first is the resolution for humidity.
+                    # The resolution is an integer indicating the number of decimal places.
+                    header_info['tmp_res'] = int(hum_and_tmp_res.hex()[1], 16)
+                    header_info['hum_res'] = int(hum_and_tmp_res.hex()[0], 16)
+                    del (interval_byte, hum_and_tmp_res)
+                    continue
+                case self.DATE_TIME:
+                    # get date time
+                    dt = self.open_file_and_read_date_time()
+                    header_info['dattim'] = QDateTime(dt['year'], dt['month'], dt['day'], dt['hour'], dt['minute'],
+                                                      dt['second'])
+                    del (dt)
+                    continue
+                case self.ALARM_SETTINGS:
+                    # TODO handle and calculate alarm settings
+                    # get alarm settings
+                    header_info['alarms'] = self.openFile.read(28)
+                    continue
+                case self.EOF:
+                    raise EOFError("Unexpected end of file while reading header")
+                case self.END_HEADER:
+                    return header_info
+
+    #   Used to get started with the first header only.
+    def read_header_version_ok(self):
+        while True:
+            this_byte = self.openFile.read(1)
+            if this_byte == b'\x02':
+                return True
+            elif this_byte == self.EOF:
+                raise EOFError("Unexpected end of file while reading header")
+                # return False
+            elif this_byte:
+                raise ValueError("Unsupported log format version")
+            else:
+                continue
+
+    # it returns a float value for any base value from 2 bytes on file.
+    def base(self):
+        #   collect new base value for data and returns float value
+        #   Reads the base value for data from the file, which is used to interpret data by
+        #   providing a point of reference for temperature and humidity to add or subtract
+        #   from using 16-bit signed integers. (Hint: Use self.to_signed_integer static method)
+        n = f"{
+        int.from_bytes(self.openFile.read(1), 'big')
+        }.{
+        int.from_bytes(self.openFile.read(1), 'big')
+        }"
+        return float(n)
+
+    #   It returns a list of three strings.
+    def open_file_and_read_three_strings(self):
+        _string_number = 0
+        ts = [b''] * 3
+        while True:
+            b = self.openFile.read(1)
+            match b:
+                case b'\x00':
+                    if _string_number > 1:
+                        break
+                    # save string
+                    # count time
+                    _string_number += 1
+                case _:
+                    # add to string
+                    ts[_string_number] += b
+        ## Convert bytes to string
+        ts = [undecoded_bytes.decode() for undecoded_bytes in ts]
+        return ts
+
+    #   It returns a dictionary with the date and time.
+    def open_file_and_read_date_time(self):
+        d_t = self.openFile.read(6)
+        ymdhms = {
+            'year': 2000,
+            'month': 0,
+            'day': 0,
+            'hour': 0,
+            'minute': 0,
+            'second': 0
+        }
+        for n, t in enumerate(ymdhms):
+            ymdhms[t] += d_t[n]
+        return ymdhms
+
+    # Used to verify data integrity before interpreting the data
+    def is_data_intact(self, filename):
+        with open(filename, "br") as infile:
+            data_blocks = []
+            while True:
+                # Read first byte
+                read_byte = infile.read(1)
+                # Check EOF
+                if read_byte == self.EOF:
+                    break
+                # Add byte to data's list
+                if read_byte != self.CHECKSUM:
+                    data_blocks.append(read_byte)
+                # Calculate checksum and compare with stored checksum
+                else:
+                    filesum = infile.read(4)
+                    checksum = hex(sum(int.from_bytes(x, byteorder='big') for x in data_blocks))[2:].zfill(4)
+                    if checksum.upper() == filesum.decode().upper():
+                        return True
+                    else:
+                        return False
+
 
 if __name__ == '__main__':
     dewk = DecompressToDB('C:/Users/sanan/PycharmProjects/PythonProject/dewkData/test.loo')
