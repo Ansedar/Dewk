@@ -125,8 +125,13 @@ class DecompressToDB:
                     # matching header begins with as the key
                     # add read block to final_data
                     if header_found:
-                        final_data[temporary_data_block['Date']] = self.merge_new_data(temporary_data_block,
-                                                                                   temporary_data_lists)
+                        final_data[
+                            temporary_data_block[
+                                'Date'
+                            ].toString('yyyy-MM-dd') + temporary_data_block[
+                                'Time'
+                            ].toString('hhmm')
+                        ] = self.merge_new_data(temporary_data_block, temporary_data_lists)
 
                     #  _  _             _
                     # | || |___ __ _ __| |___ _ _
@@ -171,8 +176,8 @@ class DecompressToDB:
                         'Mod2': header_info['sentwo'][0],  # .decode(),
                         'SN2': header_info['sentwo'][1],  # .decode(),
                         'ID2': header_info['sentwo'][2],  # .decode(),
-                        'Date': header_info['dattim'],
-                        'Time': header_info['dattim'],
+                        'Date':header_info['dattim'].date(),#.toString('yyyy-MM-dd'),
+                        'Time':header_info['dattim'].time(),#.addSecs(d_time).toString('hhmm'),
                         'interval': header_info['interv'],
                         'RecOpt': header_info['recopt'].hex(),
                         'Alarms': header_info['alarms'].hex()
@@ -248,13 +253,21 @@ class DecompressToDB:
                     # if a new temporary datablock is available, add it to the final_data dictionary with the date the
                     # matching header begins with as the key
 
-                        # add read block to final_data
-                    final_data[temporary_data_block['Date']] = self.merge_new_data(temporary_data_block, temporary_data_lists)
+                        # add the block before the checksum to final_data
+                        # since this was supposed to be the header's action.
+                    final_data[
+                        temporary_data_block[
+                            'Date'
+                        ].toString('yyyy-MM-dd') + temporary_data_block[
+                            'Time'
+                        ].toString('hhmm')
+                    ] = self.merge_new_data(temporary_data_block, temporary_data_lists)
                     # Write temporary_data_block to DB and exit
                      # this pretends to be the DB write TODO actual DB logic and write
                     for key in final_data.keys():
                         print(key)
-                    #
+                    #.addSecs(d_time).toString('hhmm')
+                    # .toString('yyyy-MM-dd')
                     # from here should delete temporary dump file used to to interpret data and exit if successful
 
                     break
