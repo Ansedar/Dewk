@@ -1,4 +1,4 @@
-import dewkInterpreter
+
 import os
 
 from PyQt6.QtCore import QDateTime
@@ -20,7 +20,80 @@ from PyQt6.QtCore import QDateTime
 # or checksum.
 #
 
-class DecompressToDB(dewkInterpreter.Interpreter):
+class DecompressToDB:
+    def __init__(self, file_path):
+        self.is_job_done = False
+        self.final_data = dict()  # [header_date: temporary_data_block]
+        # CONSTANTS
+        self.CHECKSUM_ZERO = '0000'
+        # MARKER BYTES
+        self.EOF = b''
+        self.START_HEADER = b'\x80'
+        self.RECORDING_OPTION = b'\x81'
+        self.CH1_BASE_TEMP = b'\x82'
+        self.CH1_BASE_HUM = b'\x83'
+        self.CH2_BASE_TEMP = b'\x84'
+        self.CH2_BASE_HUM = b'\x85'
+        self.ALARM_SETTINGS = b'\x86'
+        self.DATE_TIME = b'\x87'
+        self.INTERVAL_RESOLUTION = b'\x88'
+        self.SENSOR_1_ID = b'\x89'
+        self.SENSOR_2_ID = b'\x8A'
+        self.RESERVED_1 = b'\x8B'
+        self.RESERVED_2 = b'\x8C'
+        self.INSTRUMENT_ID = b'\x8D'
+        self.CHECKSUM = b'\x8E'
+        self.END_HEADER = b'\x8F'
+
+        # RECORDING INTERVALS
+
+        # self.B_ONE_SEC = b'\x00'
+        # self.B_TWO_SEC = b'\x01'
+        # self.B_FIVE_SEC = b'\x02'
+        # self.B_TEN_SEC = b'\x03'
+        # self.B_FIFTEEN_SEC = b'\x04'
+        # self.B_THIRTY_SEC = b'\x05'
+        # self.B_ONE_MIN = b'\x06'
+        # self.B_TWO_MIN = b'\x07'
+        # self.B_FIVE_MIN = b'\x08'
+        # self.B_TEN_MIN = b'\x09'
+        # self.B_FIFTEEN_MIN = b'\x0A'
+        # self.B_TWENTY_MIN = b'\x0B'
+        # self.B_THIRTY_MIN = b'\x0C'
+        # self.B_ONE_HOUR = b'\x0D'
+        #                          00 01 02 03  04  05  06  07   08   09   0A   0B    0C    0D
+        self.TIME_INTERVAL_LIST = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600]
+        # Table below used beginning at line 275
+        #    data           | Binary interpretation ( 1 is on, 0 is off ), case \x00 will never be used as it would mean no measurement is taken
+        # RECORDING OPTIONS | sensor 1 temp | sensor 1 hum | sensor 2 temp | sensor 2 hum |
+        self.T1 = b'\x01'  # █1               0               0              0
+        self.H1 = b'\x02'  # 0              █1               0              0
+        self.TH1 = b'\x03'  # █1              █1               0              0       1st most likely TBU
+        self.T2 = b'\x04'  # 0               0              █1              0
+        self.T1T2 = b'\x05'  # █1               0              █1              0
+        self.H1T2 = b'\x06'  # 0              █1              █1              0
+        self.TH1T2 = b'\x07'  # █1              █1              █1              0
+        self.H2 = b'\x08'  # 0               0               0             █1
+        self.T1H2 = b'\x09'  # █1               0               0             █1
+        self.H1H2 = b'\x0a'  # 0              █1               0             █1
+        self.TH1H2 = b'\x0b'  # █1              █1               0             █1
+        self.TH2 = b'\x0c'  # 0               0              █1             █1       2nd most likely TBU
+        self.T1TH2 = b'\x0d'  # █1               0              █1             █1
+        self.H1TH2 = b'\x0e'  # 0              █1              █1             █1
+        self.TH1TH2 = b'\x0f'  # █1              █1              █1             █1       3rd most likely TBU
+
+        # INITIAL VARIABLES
+        # Keep in mind: the file is opened when an instance of Interpreter is created.
+        # this means that each following read from a file will not start from the beginning of the file but from the current position.
+        self.openFile = open(file_path, "rb")
+
+        self.start_datetime = False
+        self.collected_data = [[], []]
+        # self.intd_data_dics_block_list = []
+        self.ir = [0] * 2
+        self.file_path = file_path
+
+    # End init
 
     def __del__(self):
         if hasattr(self, 'openFile') and self.openFile:
