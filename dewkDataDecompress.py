@@ -1,3 +1,5 @@
+import os
+
 from PyQt6.QtCore import QDateTime
 #from dewkdb import DewkDB
 
@@ -19,6 +21,8 @@ from PyQt6.QtCore import QDateTime
 
 class DecompressToDB:
     def __init__(self, file_path):
+        self.is_job_done = False
+        self.final_data = dict()  # [header_date: temporary_data_block]
         # CONSTANTS
         self.CHECKSUM_ZERO = '0000'
         # MARKER BYTES
@@ -110,7 +114,7 @@ class DecompressToDB:
         # \___ | | | | |-|||    / | |
         # \____/ \_/ \_/ \|\_/\_\ \_/
         # each header iteration will add a new dictionary to the final_data, and one time at checksum final_data[temporary_data_block['date']] = temporary_data_block
-        final_data = dict() #[header_date: temporary_data_block]
+
         temporary_data_block = dict()
         temporary_data_lists = dict()
         while True:
@@ -125,7 +129,7 @@ class DecompressToDB:
                     # matching header begins with as the key
                     # add read block to final_data
                     if header_found:
-                        final_data[
+                        self.final_data[
                             temporary_data_block[
                                 'Date'
                             ].toString('yyyy-MM-dd') + temporary_data_block[
@@ -255,7 +259,7 @@ class DecompressToDB:
 
                         # add the block before the checksum to final_data
                         # since this was supposed to be the header's action.
-                    final_data[
+                    self.final_data[
                         temporary_data_block[
                             'Date'
                         ].toString('yyyy-MM-dd') + temporary_data_block[
@@ -264,12 +268,13 @@ class DecompressToDB:
                     ] = self.merge_new_data(temporary_data_block, temporary_data_lists)
                     # Write temporary_data_block to DB and exit
                      # this pretends to be the DB write TODO actual DB logic and write
-                    for key in final_data.keys():
-                        print(key)
+                    for key in self.final_data.keys():
+                        print(self.final_data[key])
                     #.addSecs(d_time).toString('hhmm')
                     # .toString('yyyy-MM-dd')
                     # from here should delete temporary dump file used to to interpret data and exit if successful
-
+                    self.is_job_done = True
+                    del self.openFile, temporary_data_block, temporary_data_lists, header_info, read_turn, dec_places, current_base, rec_len, num_of_read_opts
                     break
                 case self.EOF:
                     raise EOFError("Unexpected end of file while reading header")
@@ -335,6 +340,10 @@ class DecompressToDB:
                 if not temporary_data_lists[key] == []:
                     temporary_data_block[key] = temporary_data_lists[key]
         return temporary_data_block
+    def get_data(self):
+        #returns unexpanded data
+        return self.final_data
+    @staticmethod
     def expand_data_block(self, temp_data_list, temporary):
         temp_data = temp_data_list + temporary
         return temp_data
@@ -498,6 +507,11 @@ class DecompressToDB:
                         return True
                     else:
                         return False
+    @staticmethod
+    def delete_dumpfile(file_path):
+        if os.path.exists(file_path):
+            os.remove(file_path)
+            print(f"{file_path} has been deleted.")
 
 
 if __name__ == '__main__':
