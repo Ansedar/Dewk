@@ -287,13 +287,16 @@ class DecompressToDB:
                         return True
                     else:
                         return False
-    @staticmethod
-    def delete_dumpfile(file_path):
-        if os.path.exists(file_path):
-            os.remove(file_path)
-            print(f"{file_path} has been deleted.")
+
+    def delete_dumpfile(self):
+        if not self.is_job_done:
+            raise ValueError("Can't delete file: dewkDataDecompress not done yet in Interpreter")
+        if os.path.exists(self.file_path):
+            os.remove(self.file_path)
+            return f"{self.file_path} has been deleted."
+        else:
+            return f"{self.file_path} does not exist."
 
 
 if __name__ == '__main__':
     dewk = DecompressToDB('C:/Users/sanan/PycharmProjects/PythonProject/dewkData/test.loo')
-    dewk.start()

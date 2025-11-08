@@ -1,10 +1,23 @@
 # I don't know if this is needed yet needs testing
 #from PyQt6.QtCore import QDateTime
+import os
+
 import dewkDataDecompress
 
 
 class Interpreter(dewkDataDecompress.DecompressToDB):
+
+
+    def print_data(self):
+        for key in self.final_data.keys():
+            print(self.final_data[key])
+    def get_data(self):
+        if self.is_job_done:
+            return self.final_data
+        else:
+            raise ValueError("dewkDataDecompress not done yet in Interpreter")
     def start(self):
+        current_base: dict[str, float]
         header_found = False
         temporary_data_block = dict()
         temporary_data_lists = dict()
@@ -16,13 +29,23 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
                     if header_found:
                         self._save_data_block(temporary_data_block, temporary_data_lists)
 
-                    header_info, dec_places, read_turn, temporary_data_lists, current_base, num_of_read_opts, rec_len = self._process_header()
+                    (header_info,
+                     dec_places,
+                     read_turn,
+                     temporary_data_lists,
+                     current_base,
+                     num_of_read_opts,
+                     rec_len) = self._process_header()
+
                     header_found = True
                     temporary_data_block = self._build_temporary_data_block(header_info)
                     continue
 
                 case self.CH1_BASE_TEMP:
-                    self._update_base_value(header_found, current_base, 'ch1t')
+                    try:
+                        self._update_base_value(header_found, current_base, 'ch1t')
+                    except ValueError:
+                        print(f"Error while updating base value for ch1t in {self.file_path}")
                     continue
                 case self.CH1_BASE_HUM:
                     self._update_base_value(header_found, current_base, 'ch1h')
@@ -39,9 +62,6 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
                         raise ValueError("Checksum found before header")
 
                     self._save_data_block(temporary_data_block, temporary_data_lists)
-
-                    for key in self.final_data.keys():
-                        print(self.final_data[key])
 
                     self.is_job_done = True
                     del self.openFile, temporary_data_block, temporary_data_lists, header_info, read_turn, dec_places, current_base, rec_len, num_of_read_opts
@@ -79,7 +99,8 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
                temporary_data_block['Time'].toString('hhmm'))
         self.final_data[key] = self.merge_new_data(temporary_data_block, temporary_data_lists)
 
-    def _initialize_header_data_structures(self):
+    @staticmethod
+    def _initialize_header_data_structures():
         """Initialize all data structures needed for header processing."""
         dec_places = dict()
         read_turn = dict(ch1t=-1, ch1h=-1, ch2t=-1, ch2h=-1)
@@ -90,7 +111,8 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
 
         return dec_places, read_turn, temporary_data_lists, current_base, num_of_read_opts, rec_len
 
-    def _calculate_decimal_places(self, header_info):
+    @staticmethod
+    def _calculate_decimal_places(header_info):
         """Calculate decimal places for temperature and humidity from header_info."""
         dec_places = dict()
 
@@ -104,8 +126,9 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
 
         return dec_places
 
-    def _configure_read_options(self, header_info, read_turn):
-        """Configure read_turn dictionary based on recording options byte."""
+    @staticmethod
+    def _configure_read_options(header_info, read_turn):
+        """Configure a read_turn dictionary based on recording options byte."""
         recopt_info = ''.join(f'{byte:08b}' for byte in header_info["recopt"])[::-1]
         num_of_read_opts = 0
 
@@ -116,8 +139,9 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
 
         return num_of_read_opts
 
-    def _build_temporary_data_block(self, header_info):
-        """Build temporary data block dictionary from header information."""
+    @staticmethod
+    def _build_temporary_data_block(header_info):
+        """Build a temporary data block dictionary from header information."""
         return {
             'IMod': header_info['instru'][0],
             'ISN': header_info['instru'][1],
@@ -136,13 +160,16 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
         }
 
     def _update_base_value(self, header_found, current_base, key):
-        """Update base value for specified channel if header has been found."""
-        if 'current_base' in locals() and header_found:
+        """Update base value for the specified channel if header has been found."""
+        current_base_is_init = 'current_base' in locals()
+        if current_base_is_init and header_found:
             current_base[key] = self.base()
+        else:
+            raise ValueError(f"Base value found: {current_base_is_init}; header found: {header_found}")
 
     def _process_data_byte(self, read_byte, rec_len, num_of_read_opts, read_turn,
                            temporary_data_lists, current_base, dec_places, header_info):
-        """Process a data byte and add measurement to appropriate list."""
+        """Process a data byte and add a measurement to the appropriate list."""
         try:
             if rec_len % num_of_read_opts == read_turn['ch1t']:
                 key = 'ch1t'
@@ -174,3 +201,4 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
 if __name__ == '__main__':
     dewk = Interpreter('C:/Users/sanan/PycharmProjects/PythonProject/dewkData/test.loo')
     dewk.start()
+    dewk.print_data()
