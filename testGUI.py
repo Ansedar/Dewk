@@ -254,7 +254,7 @@ class MainWindow(QMainWindow):
             return None
         I = Interpreter(dumpfilename) # create a I obj of Interpreter class
         #try:
-        if I.checksumOfFile(dumpfilename):
+        if I.is_data_intact(dumpfilename):
             self.database.insert_multiple(I.interpret_data())
             self.database.commit_to_DB()
         else:
