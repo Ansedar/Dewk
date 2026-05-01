@@ -24,63 +24,6 @@ class DecompressToDB:
     def __init__(self, file_path):
         self.is_job_done = False
         self.final_data = dict()  # [header_date: temporary_data_block]
-        # CONSTANTS
-        self.CHECKSUM_ZERO = '0000'
-        # MARKER BYTES
-        self.EOF = b''
-        self.START_HEADER = b'\x80'
-        self.RECORDING_OPTION = b'\x81'
-        self.CH1_BASE_TEMP = b'\x82'
-        self.CH1_BASE_HUM = b'\x83'
-        self.CH2_BASE_TEMP = b'\x84'
-        self.CH2_BASE_HUM = b'\x85'
-        self.ALARM_SETTINGS = b'\x86'
-        self.DATE_TIME = b'\x87'
-        self.INTERVAL_RESOLUTION = b'\x88'
-        self.SENSOR_1_ID = b'\x89'
-        self.SENSOR_2_ID = b'\x8A'
-        self.RESERVED_1 = b'\x8B'
-        self.RESERVED_2 = b'\x8C'
-        self.INSTRUMENT_ID = b'\x8D'
-        self.CHECKSUM = b'\x8E'
-        self.END_HEADER = b'\x8F'
-
-        # RECORDING INTERVALS
-
-        # self.B_ONE_SEC = b'\x00'
-        # self.B_TWO_SEC = b'\x01'
-        # self.B_FIVE_SEC = b'\x02'
-        # self.B_TEN_SEC = b'\x03'
-        # self.B_FIFTEEN_SEC = b'\x04'
-        # self.B_THIRTY_SEC = b'\x05'
-        # self.B_ONE_MIN = b'\x06'
-        # self.B_TWO_MIN = b'\x07'
-        # self.B_FIVE_MIN = b'\x08'
-        # self.B_TEN_MIN = b'\x09'
-        # self.B_FIFTEEN_MIN = b'\x0A'
-        # self.B_TWENTY_MIN = b'\x0B'
-        # self.B_THIRTY_MIN = b'\x0C'
-        # self.B_ONE_HOUR = b'\x0D'
-        #                          00 01 02 03  04  05  06  07   08   09   0A   0B    0C    0D
-        self.TIME_INTERVAL_LIST = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600]
-        # Table below used beginning at line 275
-        #    data           | Binary interpretation ( 1 is on, 0 is off ), case \x00 will never be used as it would mean no measurement is taken
-        # RECORDING OPTIONS | sensor 1 temp | sensor 1 hum | sensor 2 temp | sensor 2 hum |
-        self.T1 = b'\x01'  # █1               0               0              0
-        self.H1 = b'\x02'  # 0              █1               0              0
-        self.TH1 = b'\x03'  # █1              █1               0              0       1st most likely TBU
-        self.T2 = b'\x04'  # 0               0              █1              0
-        self.T1T2 = b'\x05'  # █1               0              █1              0
-        self.H1T2 = b'\x06'  # 0              █1              █1              0
-        self.TH1T2 = b'\x07'  # █1              █1              █1              0
-        self.H2 = b'\x08'  # 0               0               0             █1
-        self.T1H2 = b'\x09'  # █1               0               0             █1
-        self.H1H2 = b'\x0a'  # 0              █1               0             █1
-        self.TH1H2 = b'\x0b'  # █1              █1               0             █1
-        self.TH2 = b'\x0c'  # 0               0              █1             █1       2nd most likely TBU
-        self.T1TH2 = b'\x0d'  # █1               0              █1             █1
-        self.H1TH2 = b'\x0e'  # 0              █1              █1             █1
-        self.TH1TH2 = b'\x0f'  # █1              █1              █1             █1       3rd most likely TBU
 
         # INITIAL VARIABLES
         # Keep in mind: the file is opened when an instance of Interpreter is created.
@@ -112,16 +55,6 @@ class DecompressToDB:
 
     def write_to_db(self):
         pass
-    @staticmethod
-    def merge_new_data(temporary_data_block, temporary_data_lists):
-        # if a new set of measurements is available, add it to the temporary datablock
-        # this step is important because depending on what reading option is used the final_data lists will vary
-        # some of the data might not be used so it's not necessary to add it to the final output
-        if temporary_data_lists:
-            for key in temporary_data_lists.keys():
-                if not temporary_data_lists[key] == []:
-                    temporary_data_block[key] = temporary_data_lists[key]
-        return temporary_data_block
 
     def get_data(self):
         if self.is_job_done:
@@ -163,15 +96,15 @@ class DecompressToDB:
             match read_byte:
                 case self.INSTRUMENT_ID:
                     # get instrument id
-                    header_info['instru'] = self.open_file_and_read_three_strings()
+                    header_info['instru'] = self._open_file_and_read_three_strings()
                     continue
                 case self.SENSOR_1_ID:
                     # get sensor 1 id
-                    header_info['senone'] = self.open_file_and_read_three_strings()
+                    header_info['senone'] = self._open_file_and_read_three_strings()
                     continue
                 case self.SENSOR_2_ID:
                     # get sensor 2 id
-                    header_info['sentwo'] = self.open_file_and_read_three_strings()
+                    header_info['sentwo'] = self._open_file_and_read_three_strings()
                     continue
                 case self.RECORDING_OPTION:
                     # get recording option
@@ -193,7 +126,7 @@ class DecompressToDB:
                     continue
                 case self.DATE_TIME:
                     # get date time
-                    dt = self.open_file_and_read_date_time()
+                    dt = self._open_file_and_read_date_time()
                     header_info['dattim'] = QDateTime(dt['year'], dt['month'], dt['day'], dt['hour'], dt['minute'],
                                                       dt['second'])
                     del dt
@@ -209,7 +142,7 @@ class DecompressToDB:
                     return header_info
 
     #   Used to get started with the first header only.
-    def read_header_version_ok(self):
+    def _read_header_version_ok(self):
         while True:
             this_byte = self.openFile.read(1)
             if this_byte == b'\x02':
@@ -223,7 +156,7 @@ class DecompressToDB:
                 continue
 
     # it returns a float value for any base value from 2 bytes on file.
-    def base(self):
+    def get_base(self):
         #   collect new base value for data and returns float value
         #   Reads the base value for data from the file, which is used to interpret data by
         #   providing a point of reference for temperature and humidity to add or subtract
@@ -236,7 +169,7 @@ class DecompressToDB:
         return float(n)
 
     #   It returns a list of three strings.
-    def open_file_and_read_three_strings(self):
+    def _open_file_and_read_three_strings(self):
         _string_number = 0
         ts = [b''] * 3
         while True:
@@ -256,7 +189,7 @@ class DecompressToDB:
         return ts
 
     #   It returns a dictionary with the date and time.
-    def open_file_and_read_date_time(self):
+    def _open_file_and_read_date_time(self):
         d_t = self.openFile.read(6)
         ymdhms = {
             'year': 2000,
@@ -292,7 +225,7 @@ class DecompressToDB:
                     else:
                         return False
 
-    def delete_dumpfile(self):
+    def delete_dumpfile(self): #TODO: investigate implementation
         if not self.is_job_done:
             raise ValueError("Can't delete file: dewkDataDecompress not done yet in Interpreter")
         if os.path.exists(self.file_path):

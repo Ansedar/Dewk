@@ -308,10 +308,10 @@ class MainWindow(QMainWindow):
         date_stop =  self.date_widget_stop.date().toString("yyyy-MM-dd")
         print(date_start)
         
-        datafromdb = self.database.getDBFromToDates(date_start, date_stop)
+        datafromdb = self.database.get_data_range_ymd(date_start, date_stop)
         print(datafromdb)
       
-        data = self.database.datatable(datafromdb)
+        data = self.database.get_all_data_lines(datafromdb)
         print(data)
         # data = [
             # [51,8,4,6],
