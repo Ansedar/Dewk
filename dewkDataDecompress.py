@@ -1,6 +1,6 @@
 
 import os
-
+from dewkConstants import CHECKSUM_ZERO, TIME_INTERVAL_LIST, MarkerBytes, RecordingOption
 from PyQt6.QtCore import QDateTime
 #from dewkdb import DewkDB
 
@@ -94,27 +94,27 @@ class DecompressToDB:
         while True:
             read_byte = self.openFile.read(1)
             match read_byte:
-                case self.INSTRUMENT_ID:
+                case MarkerBytes.INSTRUMENT_ID:
                     # get instrument id
                     header_info['instru'] = self._open_file_and_read_three_strings()
                     continue
-                case self.SENSOR_1_ID:
+                case MarkerBytes.SENSOR_1_ID:
                     # get sensor 1 id
                     header_info['senone'] = self._open_file_and_read_three_strings()
                     continue
-                case self.SENSOR_2_ID:
+                case MarkerBytes.SENSOR_2_ID:
                     # get sensor 2 id
                     header_info['sentwo'] = self._open_file_and_read_three_strings()
                     continue
-                case self.RECORDING_OPTION:
+                case MarkerBytes.RECORDING_OPTION:
                     # get recording option
                     header_info['recopt'] = self.openFile.read(1)
                     continue
-                case self.INTERVAL_RESOLUTION:
+                case MarkerBytes.INTERVAL_RESOLUTION:
                     # get interval and resolution
                     interval_byte = int.from_bytes(self.openFile.read(1), byteorder='big')
                     if interval_byte < 13:
-                        header_info['interv'] = self.TIME_INTERVAL_LIST[interval_byte]
+                        header_info['interv'] = TIME_INTERVAL_LIST[interval_byte]
                     else:
                         raise ValueError("Invalid interval")
                     hum_and_tmp_res = self.openFile.read(1)
@@ -124,21 +124,21 @@ class DecompressToDB:
                     header_info['hum_res'] = int(hum_and_tmp_res.hex()[0], 16)
                     del (interval_byte, hum_and_tmp_res)
                     continue
-                case self.DATE_TIME:
+                case MarkerBytes.DATE_TIME:
                     # get date time
                     dt = self._open_file_and_read_date_time()
                     header_info['dattim'] = QDateTime(dt['year'], dt['month'], dt['day'], dt['hour'], dt['minute'],
                                                       dt['second'])
                     del dt
                     continue
-                case self.ALARM_SETTINGS:
+                case MarkerBytes.ALARM_SETTINGS:
                     # TODO handle and calculate alarm settings
                     # get alarm settings
                     header_info['alarms'] = self.openFile.read(28)
                     continue
-                case self.EOF:
+                case MarkerBytes.EOF:
                     raise EOFError("Unexpected end of file while reading header")
-                case self.END_HEADER:
+                case MarkerBytes.END_HEADER:
                     return header_info
 
     #   Used to get started with the first header only.
@@ -147,7 +147,7 @@ class DecompressToDB:
             this_byte = self.openFile.read(1)
             if this_byte == b'\x02':
                 return True
-            elif this_byte == self.EOF:
+            elif this_byte == MarkerBytes.EOF:
                 raise EOFError("Unexpected end of file while reading header")
                 # return False
             elif this_byte:
@@ -161,11 +161,11 @@ class DecompressToDB:
         #   Reads the base value for data from the file, which is used to interpret data by
         #   providing a point of reference for temperature and humidity to add or subtract
         #   from using 16-bit signed integers. (Hint: Use self.to_signed_integer static method)
-        n = f"{
+        n = f"""{
         int.from_bytes(self.openFile.read(1), 'big')
         }.{
         int.from_bytes(self.openFile.read(1), 'big')
-        }"
+        }"""
         return float(n)
 
     #   It returns a list of three strings.
@@ -211,10 +211,10 @@ class DecompressToDB:
                 # Read first byte
                 read_byte = infile.read(1)
                 # Check EOF
-                if read_byte == self.EOF:
+                if read_byte == MarkerBytes.EOF:
                     break
                 # Add byte to data's list
-                if read_byte != self.CHECKSUM:
+                if read_byte != MarkerBytes.CHECKSUM:
                     data_blocks.append(read_byte)
                 # Calculate checksum and compare with stored checksum
                 else:
