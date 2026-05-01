@@ -3,7 +3,14 @@
 import os
 
 import dewkDataDecompress
+from dewkConstants import CHECKSUM_ZERO, TIME_INTERVAL_LIST, MarkerBytes, RecordingOption
 
+#  Example:
+# if read_byte == MarkerBytes.START_HEADER.value:
+#     ...
+# if read_byte == MarkerBytes.CHECKSUM.value:
+#     ...
+# interval_seconds = TIME_INTERVAL_LIST[interval_code]
 
 class Interpreter(dewkDataDecompress.DecompressToDB):
 
@@ -21,7 +28,7 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
         while True:
             read_byte = self.openFile.read(1)
             match read_byte:
-                case self.START_HEADER:
+                case MarkerBytes.START_HEADER:
                     if header_found:
                         self._save_data_block(temporary_data_block, temporary_data_lists)
 
@@ -37,23 +44,23 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
                     temporary_data_block = self._build_temporary_data_block(header_info)
                     continue
 
-                case self.CH1_BASE_TEMP:
+                case MarkerBytes.CH1_BASE_TEMP:
                     try:
                         self._update_base_value(header_found, current_base, 'ch1t')
                     except ValueError:
-                        print(f"Error while updating base value for ch1t in {self.file_path}")
+                        print(f"Error while updating get_base value for ch1t in {self.file_path}")
                     continue
-                case self.CH1_BASE_HUM:
+                case MarkerBytes.CH1_BASE_HUM:
                     self._update_base_value(header_found, current_base, 'ch1h')
                     continue
-                case self.CH2_BASE_TEMP:
+                case MarkerBytes.CH2_BASE_TEMP:
                     self._update_base_value(header_found, current_base, 'ch2t')
                     continue
-                case self.CH2_BASE_HUM:
+                case MarkerBytes.CH2_BASE_HUM:
                     self._update_base_value(header_found, current_base, 'ch2h')
                     continue
 
-                case self.CHECKSUM:
+                case MarkerBytes.CHECKSUM:
                     if not header_found:
                         raise ValueError("Checksum found before header")
 
@@ -63,7 +70,7 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
                     del self.openFile, temporary_data_block, temporary_data_lists, header_info, read_turn, dec_places, current_base, rec_len, num_of_read_opts
                     break
 
-                case self.EOF:
+                case MarkerBytes.EOF:
                     raise EOFError("Unexpected end of file while reading header")
 
                 case _:
@@ -78,7 +85,7 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
 
     def _process_header(self):
         """Process header and return all necessary data structures."""
-        if not self.read_header_version_ok():
+        if not self._read_header_version_ok():
             raise ValueError("No valid header found")
 
         header_info = self.get_header_info()
@@ -89,11 +96,22 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
 
         return header_info, dec_places, read_turn, temporary_data_lists, current_base, num_of_read_opts, rec_len
 
+    @staticmethod
+    def _merge_new_data(temporary_data_block, temporary_data_lists):
+        # if a new set of measurements is available, add it to the temporary datablock
+        # this step is important because depending on what reading option is used the final_data lists will vary
+        # some of the data might not be used so it's not necessary to add it to the final output
+        if temporary_data_lists:
+            for key in temporary_data_lists.keys():
+                if not temporary_data_lists[key] == []:
+                    temporary_data_block[key] = temporary_data_lists[key]
+        return temporary_data_block
+
     def _save_data_block(self, temporary_data_block, temporary_data_lists):
         """Save temporary data block to final_data with formatted key."""
         key = (temporary_data_block['Date'].toString('yyyy-MM-dd') +
                temporary_data_block['Time'].toString('hhmm'))
-        self.final_data[key] = self.merge_new_data(temporary_data_block, temporary_data_lists)
+        self.final_data[key] = self._merge_new_data(temporary_data_block, temporary_data_lists)
 
     @staticmethod
     def _initialize_header_data_structures():
@@ -156,10 +174,10 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
         }
 
     def _update_base_value(self, header_found, current_base, key):
-        """Update base value for the specified channel if header has been found."""
+        """Update get_base value for the specified channel if header has been found."""
         current_base_is_init = 'current_base' in locals()
         if current_base_is_init and header_found:
-            current_base[key] = self.base()
+            current_base[key] = self.get_base()
         else:
             raise ValueError(f"Base value found: {current_base_is_init}; header found: {header_found}")
 
