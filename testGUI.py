@@ -240,8 +240,8 @@ class MainWindow(QMainWindow):
         # TODO: pop up: se
     def help(self):
         print("help")
-        
-    def retrieveDataBtn(self, c):
+
+    def retrieveDataBtn(self, c: bool) -> None:
         q=Query()
         dateStart = self.date_widget_start.date().toString("yyyy,M,d,0,0,0")
         dateStop = self.date_widget_stop.date().toString("yyyy,M,d,0,0,0")
