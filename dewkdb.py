@@ -242,6 +242,18 @@ class DewkDB:
     def get_all_data_lines(self, selected_data):
         return [list(row) for row in selected_data.fetchall()]
 
+    def close(self):
+        """Release the SQLite connection.
+
+        A sqlite3 connection is bound to the thread that created it, so a
+        background worker opens its own DewkDB and calls this when finished
+        (see the job-runner in dewkGUI). Safe to call more than once.
+        """
+        try:
+            self.con.close()
+        except Exception:
+            pass
+
 
 if __name__ == '__main__':
     dbdata = DewkDB()
