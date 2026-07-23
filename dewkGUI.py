@@ -1,16 +1,21 @@
 from PyQt6.QtGui import *
 from PyQt6.QtWidgets import *
 from PyQt6.QtCore import *
+from PyQt6.QtPrintSupport import *
 from tableModel import TableModel
 from dewkdb import DewkDB, DewkDBError
 from dewkQuery import Query, DewkCommError
 from dewkInterpreter import Interpreter
-from dewkAnalysis import detect_events, events_to_rows, EVENT_COLUMNS, c_to_f
+from dewkAnalysis import (detect_events, events_to_rows, EVENT_COLUMNS, c_to_f,
+                          oot_readings)
+from dewkReport import (ReportMeta, build_report_html, write_report_xlsx,
+                        limits_from_minmax)
 from dewkSerialReset import reset_port, SerialResetError
 from dewkConstants import TIME_INTERVAL_LIST
 import dewkMeta
 import dewkExport
 from dewkFilters import FilterProfile, load_profiles, save_profiles
+from pathlib import Path
 import configparser
 import sys
 import traceback
@@ -846,6 +851,415 @@ class FilterProfileDialog(QDialog):
         self.accept()
 
 
+class CollapsibleSection(QWidget):
+    """One spoiler/accordion help topic: a clickable header that shows or hides
+    its rich-text body.
+
+    Topics start collapsed so the Help window stays scannable; the tech expands
+    only the topic they need (or the search box expands the matches for them).
+    """
+
+    def __init__(self, title, body_html, parent=None):
+        super().__init__(parent)
+        self.title = title
+        self._body_html = body_html
+
+        self.toggle = QToolButton()
+        self.toggle.setText(title)
+        self.toggle.setCheckable(True)
+        self.toggle.setChecked(False)
+        self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.toggle.setStyleSheet(
+            "QToolButton { border: none; font-weight: bold; text-align: left; padding: 4px; }"
+        )
+        self.toggle.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.toggle.toggled.connect(self._on_toggled)
+
+        self.body = QLabel(body_html)
+        self.body.setWordWrap(True)
+        self.body.setTextFormat(Qt.TextFormat.RichText)
+        self.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.body.setOpenExternalLinks(True)
+        self.body.setContentsMargins(22, 0, 8, 8)
+        self.body.setVisible(False)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.toggle)
+        layout.addWidget(self.body)
+
+    def _on_toggled(self, checked):
+        self.toggle.setArrowType(
+            Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
+        self.body.setVisible(checked)
+
+    def set_expanded(self, expanded):
+        self.toggle.setChecked(expanded)
+
+    def plain_text(self):
+        """Title + tag-stripped body, lower-cased, for keyword searching."""
+        doc = QTextDocument()
+        doc.setHtml(self._body_html)
+        return (self.title + " " + doc.toPlainText()).lower()
+
+
+class HelpDialog(QDialog):
+    """Searchable, spoiler-style help for using Dewk.
+
+    A search box at the top filters topics by title and body text and expands
+    the matches; clearing it collapses everything back to the topic list.
+
+    Formatting notation used throughout the topics (also documented in the
+    "How to read these instructions" topic):
+        [BRACKETS]      press the matching hard button on the DewK front panel.
+        italics         an on-screen menu option; move to it with the arrow keys.
+        Setting = value a value you change in place with the arrow keys.
+    """
+
+    TOPICS = [
+        ("What this program is for", """
+            <p><b>Dewk</b> is the SHOP&nbsp;<SHOP_ID> database manager for the
+            environmental data (temperature and humidity) logged by the
+            Fluke&nbsp;DewK&nbsp;1620A thermohygrometers in the workspaces.</p>
+            <p>Its job is to <b>back up, sort, and store</b> the readings pulled
+            from the DewKs so they live in one searchable database instead of
+            only on each instrument.</p>
+            <p><b>Why it helps:</b> reviewing a whole year of logs by hand means
+            reading them line by line to find every out-of-tolerance (OOT)
+            moment. Dewk pulls the readings once and finds the OOT periods for
+            you, and it surfaces gaps in the record &mdash; so you can also catch
+            days a tech missed while logging manually.</p>
+        """),
+        ("How to read these instructions (formatting key)", """
+            <p>The setup steps below use a shorthand:</p>
+            <ul>
+              <li><b>[BRACKETS]</b> &mdash; press the matching <b>hard button</b>
+                  on the DewK's front panel, e.g. <b>[ENTER]</b> or
+                  <b>[MENU]</b>.</li>
+              <li><i>Italics</i> &mdash; an on-screen <b>menu option</b>; move to
+                  it with the <b>arrow</b> hard keys.</li>
+              <li><code>Setting&nbsp;=&nbsp;value</code> &mdash; a setting you can
+                  <b>change in place</b> using the arrow keys before you confirm
+                  it with <b>[ENTER]</b>.</li>
+            </ul>
+        """),
+        ("Establishing a serial connection (PC side)", """
+            <ol>
+              <li>Connect the DewK to this PC with the RS-232 serial cable (or a
+                  USB-to-serial adapter).</li>
+              <li>Open <b>Settings &rarr; Preferences</b>.</li>
+              <li>Choose the <b>COM port</b> the DewK is on from the port list.
+                  Leave <code>Baud&nbsp;=&nbsp;9600</code> unless you changed it on
+                  the instrument &mdash; the two must match.</li>
+              <li>Click <b>Test connection</b> to confirm the DewK answers, then
+                  <b>Save</b>.</li>
+              <li>If the port is stuck or reported "in use" after a failed
+                  transfer, use <b>Settings &rarr; Reset serial port</b>, then try
+                  again.</li>
+            </ol>
+            <p style="color:#b00;"><b>&#9888; While data is transferring, do not
+            touch or unplug the serial cable.</b> A severed connection mid-dump
+            loses the transfer. The red status-bar warning is shown the whole
+            time a transfer is running.</p>
+        """),
+        ("Setting up the DewK to send data", """
+            <p>On the DewK's front panel:</p>
+            <p style="margin-left:8px;">
+              <b>[MENU]</b> &rarr; <i>System</i> <b>[ENTER]</b> &rarr;
+              <i>COMM Setting</i> <b>[ENTER]</b> &rarr;
+              <code>Port&nbsp;=&nbsp;Serial</code> <b>[ENTER]</b> &rarr;
+              <code>Baud&nbsp;=&nbsp;9600</code> <b>[ENTER]</b> &rarr;
+              <code>LF&nbsp;=&nbsp;ON</code> <b>[ENTER]</b> &rarr;
+              keep pressing <b>[ENTER]</b> to accept the remaining settings until
+              the menu exits.
+            </p>
+            <p>The DewK's <code>Baud</code> must match the <b>Baud</b> set in
+            Preferences (9600).</p>
+        """),
+        ("Retrieving data from the DewK", """
+            <ol>
+              <li>Set the <b>start</b> and <b>stop</b> dates for the range you
+                  want to pull.</li>
+              <li>Click <b>Retrieve from DewK</b>.</li>
+              <li>The status bar shows the download progress, then verifying,
+                  interpreting, and storing. Keep hands off the cable until it
+                  finishes.</li>
+            </ol>
+            <p>New readings are added to the database. Re-pulling a range that
+            overlaps data you already have is safe &mdash; duplicate readings are
+            ignored, so nothing is doubled up.</p>
+        """),
+        ("Viewing stored readings", """
+            <ol>
+              <li>Set the <b>start</b> and <b>stop</b> dates, and optionally a
+                  <b>Sensor ID</b> or <b>Serial number</b> filter.</li>
+              <li>Click <b>View from database</b> to list every reading in that
+                  range.</li>
+              <li>Use the <b>&deg;F / &deg;C</b> toggle to switch temperature
+                  units; the table re-renders in place.</li>
+            </ol>
+            <p>This reads only from the database, so no serial connection is
+            needed.</p>
+        """),
+        ("Finding out-of-tolerance (OOT) events", """
+            <ol>
+              <li>Set the <b>date range</b> and, if needed, the sensor
+                  filters.</li>
+              <li>Create a <b>filter profile</b> with temperature and/or humidity
+                  limits under <b>Filters &rarr; Manage profiles</b>, then apply
+                  it from the <b>Filters</b> menu.</li>
+              <li>The event table lists only the periods that went out of
+                  tolerance (plus gaps in the record).</li>
+            </ol>
+            <p>Dewk lists only the periods that went out of tolerance (plus gaps
+            in the record) instead of every reading &mdash; so you review a year
+            of logs without scanning line by line, and spot missed manual
+            entries.</p>
+        """),
+        ("Exporting the out-of-tolerance (OOT) report", """
+            <ol>
+              <li>Set the <b>date range</b> and any sensor filters.</li>
+              <li>Apply a <b>filter profile</b> (its temperature/humidity limits
+                  set the tolerances) from the <b>Filters</b> menu, or leave it
+                  and you will be asked which profile to use.</li>
+              <li>Open <b>File &rarr; Export &rarr; Out-of-tolerance
+                  report&hellip;</b>. Type the <b>Area</b> into the header field;
+                  the preview updates live.</li>
+              <li>From the preview, <b>Print</b>, <b>Save as Excel</b>, or
+                  <b>Save as PDF</b> the SHOP&nbsp;<SHOP_ID> deviation chart, or
+                  <b>Print a blank template</b> to fill in by hand.</li>
+            </ol>
+            <p>For an empty form without pulling data, use
+            <b>File &rarr; Export &rarr; Blank OOT report template&hellip;</b>.</p>
+        """),
+        ("Backing up and restoring the database", """
+            <p>The database file currently in use is shown and set in
+            <b>Settings &rarr; Preferences</b> (the <b>Database file</b>
+            field).</p>
+            <ul>
+              <li><b>File &rarr; Back up database</b> writes a single, consistent
+                  copy of the database that you can save to external media
+                  (network share, USB drive, etc.). Keep regular backups off this
+                  machine.</li>
+              <li><b>File &rarr; Restore database</b> replaces the current
+                  database with a backup you pick. You are asked to confirm first,
+                  because this overwrites the live data.</li>
+            </ul>
+        """),
+        ("Settings and Preferences", """
+            <p><b>Settings &rarr; Preferences</b> holds:</p>
+            <ul>
+              <li>the <b>database file</b> in use;</li>
+              <li>the default <b>temperature unit</b> (&deg;F or &deg;C);</li>
+              <li>all <b>serial parameters</b> &mdash; port, baud, parity, byte
+                  size, stop bits, timeout, and flow control.</li>
+            </ul>
+            <p>Use <b>Test connection</b> to confirm the DewK responds with the
+            values on screen before you Save.</p>
+        """),
+        ("Getting help / contact", """
+            <p>For help with this software or the DewK setup, contact:</p>
+            <p style="margin-left:8px;">
+              <b>Author:</b> Ansedar<br>
+              <b>Email:</b>
+              <a href="mailto:Ansedar331@gmail.com">Ansedar331@gmail.com</a>
+            </p>
+        """),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Dewk Help")
+        self.resize(660, 580)
+        self._build_ui()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(
+            "Search help (e.g. serial, backup, tolerance, baud)…")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._on_search)
+        layout.addWidget(self.search)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        self._sections_layout = QVBoxLayout(container)
+        self._sections_layout.setContentsMargins(4, 4, 4, 4)
+        self._sections_layout.setSpacing(2)
+
+        self.sections = []
+        for title, body in self.TOPICS:
+            section = CollapsibleSection(title, body)
+            self.sections.append(section)
+            self._sections_layout.addWidget(section)
+        self._sections_layout.addStretch(1)
+
+        scroll.setWidget(container)
+        layout.addWidget(scroll, 1)
+
+        self._no_match = QLabel("No topics match your search.")
+        self._no_match.setStyleSheet("color: gray; padding: 4px;")
+        self._no_match.setVisible(False)
+        layout.addWidget(self._no_match)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+
+    def _on_search(self, text):
+        """Filter topics by keyword: show and expand matches, hide the rest.
+
+        With an empty box every topic is visible and collapsed again.
+        """
+        query = text.strip().lower()
+        any_visible = False
+        for section in self.sections:
+            if not query:
+                section.setVisible(True)
+                section.set_expanded(False)
+                any_visible = True
+            else:
+                match = query in section.plain_text()
+                section.setVisible(match)
+                section.set_expanded(match)
+                any_visible = any_visible or match
+        self._no_match.setVisible(bool(query) and not any_visible)
+
+
+class ExportDialog(QDialog):
+    """Preview the OOT deviation-chart report and print / save it.
+
+    The layout comes from dewkReport (one HTML builder feeds the preview, the
+    printer, and the PDF; a separate xlsxwriter path produces the .xlsx), so all
+    four outputs match. The tech types the AREA into the header field and the
+    preview updates live.
+    """
+
+    # Rows in a printed blank template (roughly one page to fill in by hand).
+    BLANK_TEMPLATE_ROWS = 40
+
+    def __init__(self, meta, rows, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Export out-of-tolerance report")
+        self.resize(820, 620)
+        self._meta = meta
+        self._rows = rows
+        self._build_ui()
+        self._refresh_preview()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+
+        area_row = QHBoxLayout()
+        area_row.addWidget(QLabel("Area:"))
+        self.area_edit = QLineEdit(self._meta.area)
+        self.area_edit.setPlaceholderText("Workspace / area name for the header")
+        self.area_edit.textChanged.connect(self._on_area_changed)
+        area_row.addWidget(self.area_edit, 1)
+        layout.addLayout(area_row)
+
+        self.preview = QTextBrowser()
+        layout.addWidget(self.preview, 1)
+
+        if not self._rows:
+            note = QLabel("No readings were out of tolerance for this range — "
+                          "you can still print a blank template to fill in.")
+            note.setStyleSheet("color: gray;")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+
+        btn_row = QHBoxLayout()
+        self.print_btn = QPushButton("Print…")
+        self.print_btn.clicked.connect(self._print_report)
+        self.excel_btn = QPushButton("Save as Excel…")
+        self.excel_btn.clicked.connect(self._save_excel)
+        self.pdf_btn = QPushButton("Save as PDF…")
+        self.pdf_btn.clicked.connect(self._save_pdf)
+        self.blank_btn = QPushButton("Print blank template…")
+        self.blank_btn.clicked.connect(self._print_blank)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.reject)
+
+        for b in (self.print_btn, self.excel_btn, self.pdf_btn, self.blank_btn):
+            btn_row.addWidget(b)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        # The data outputs need at least one OOT row; the blank template does not.
+        have_rows = bool(self._rows)
+        for b in (self.print_btn, self.excel_btn, self.pdf_btn):
+            b.setEnabled(have_rows)
+
+    # ---- preview -----------------------------------------------------------
+    def _on_area_changed(self, text):
+        self._meta.area = text
+        self._refresh_preview()
+
+    def _refresh_preview(self):
+        self.preview.setHtml(build_report_html(self._meta, self._rows))
+
+    def _document(self, rows, blank_rows=0):
+        doc = QTextDocument()
+        doc.setHtml(build_report_html(self._meta, rows, blank_rows=blank_rows))
+        return doc
+
+    # ---- outputs -----------------------------------------------------------
+    def _print_document(self, doc):
+        printer = QPrinter()
+        dialog = QPrintDialog(printer, self)
+        if dialog.exec():
+            doc.print(printer)
+
+    def _print_report(self):
+        self._print_document(self._document(self._rows))
+
+    def _print_blank(self):
+        self._print_document(
+            self._document([], blank_rows=self.BLANK_TEMPLATE_ROWS))
+
+    def _save_pdf(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save report as PDF", f"{self._file_stem()}_OOT.pdf",
+            "PDF files (*.pdf)")
+        if not path:
+            return
+        try:
+            printer = QPrinter()
+            printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+            printer.setOutputFileName(path)
+            self._document(self._rows).print(printer)
+        except Exception as e:
+            critical_box(self, "Could not save PDF", str(e))
+            return
+        info_box(self, "Saved", f"PDF saved to:\n{path}")
+
+    def _save_excel(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save report as Excel", f"{self._file_stem()}_OOT.xlsx",
+            "Excel files (*.xlsx)")
+        if not path:
+            return
+        try:
+            write_report_xlsx(path, self._meta, self._rows)
+        except Exception as e:
+            critical_box(self, "Could not save Excel file", str(e))
+            return
+        info_box(self, "Saved", f"Excel file saved to:\n{path}")
+
+    def _file_stem(self):
+        """A safe file-name stem from the area (falls back to 'dewk')."""
+        raw = (self._meta.area or "dewk").strip().replace(" ", "_")
+        cleaned = "".join(c for c in raw if c.isalnum() or c in "._-")
+        return cleaned or "dewk"
+
+
 class MainWindow(QMainWindow):
 
     CONFIG_FILE = "config.ini"
@@ -1055,10 +1469,22 @@ class MainWindow(QMainWindow):
         export_menu = file_menu.addMenu("&Export")
         act_export_view = QAction("Current view to &Excel…", self)
         act_export_view.triggered.connect(self.exportCurrentView)
-        act_export_form = QAction("Blank &form…", self)
+        act_export_form = QAction("Blank log &form…", self)
         act_export_form.triggered.connect(self.exportBlankForm)
+        act_export_oot = QAction("&Out-of-tolerance report…", self)
+        act_export_oot.setStatusTip(
+            "Preview, print or save the SHOP <SHOP_ID> OOT deviation chart for the "
+            "current range and filter profile.")
+        act_export_oot.triggered.connect(self.exportReadings)
+        act_export_blank_oot = QAction("Blank OOT report &template…", self)
+        act_export_blank_oot.setStatusTip(
+            "Print a blank SHOP <SHOP_ID> deviation chart to fill in by hand.")
+        act_export_blank_oot.triggered.connect(self.exportBlankReport)
         export_menu.addAction(act_export_view)
         export_menu.addAction(act_export_form)
+        export_menu.addSeparator()
+        export_menu.addAction(act_export_oot)
+        export_menu.addAction(act_export_blank_oot)
 
         # --- Settings: preferences, device settings, port reset, purge ------
         settings_menu = menu.addMenu("&Settings")
@@ -1226,6 +1652,88 @@ class MainWindow(QMainWindow):
             return
         info_box(self, "Export complete", f"Saved blank form:\n{path}")
 
+    def exportReadings(self, checked=False):
+        """Build the SHOP <SHOP_ID> OOT deviation-chart report and open the preview.
+
+        An OOT chart needs a tolerance band, so its limits come from a filter
+        profile (Filters menu): the active profile if one is applied, otherwise
+        the tech is asked which profile to use. The report runs its own query
+        from the current date range + sensor filters.
+        """
+        profile = self._active_profile
+        if not isinstance(profile, FilterProfile):
+            profile = self._choose_profile_for_report()
+            if profile is None:
+                return
+
+        temp_limits = profile.temp_limits()
+        hum_limits = profile.hum_limits()
+        if temp_limits is None and hum_limits is None:
+            warning_box(
+                self, "No tolerance set",
+                f"The filter profile '{profile.name}' has no temperature or "
+                "humidity band enabled. Pick or create a profile with a "
+                "tolerance band (Filters ▸ Manage profiles) to build an "
+                "out-of-tolerance report.")
+            return
+
+        unit = profile.unit
+        meta = ReportMeta(area="", unit=unit)
+        if temp_limits is not None:
+            meta.temp_center, meta.temp_tol = limits_from_minmax(*temp_limits)
+        if hum_limits is not None:
+            meta.hum_center, meta.hum_tol = limits_from_minmax(*hum_limits)
+
+        start, end = self._range_bounds()
+        nickname, serial = self._sensor_filters()
+        self.statusLabel.setText("Building report…")
+        try:
+            cursor = self.database.get_readings(start, end, nickname, serial)
+            rows = self.database.get_all_data_lines(cursor)
+        except Exception as e:
+            critical_box(self, "Could not read database", str(e))
+            self.statusLabel.setText("Ready")
+            return
+
+        report_rows = oot_readings(rows, temp_limits=temp_limits,
+                                   hum_limits=hum_limits, temp_unit=unit)
+        self.statusLabel.setText(
+            f"Ready — {len(report_rows)} out-of-tolerance reading(s)")
+        ExportDialog(meta, report_rows, self).exec()
+
+    def exportBlankReport(self, checked=False):
+        """Open the report preview with no data so a blank template can print."""
+        ExportDialog(ReportMeta(area="", unit=self.temp_unit), [], self).exec()
+
+    def _choose_profile_for_report(self):
+        """Ask which filter profile's tolerances to use for the OOT report.
+
+        Returns a usable FilterProfile, or None if the tech cancels or has
+        none with a tolerance band.
+        """
+        usable = [p for p in self.profiles
+                  if p.temp_limits() is not None or p.hum_limits() is not None]
+        if not usable:
+            warning_box(
+                self, "No filter profiles",
+                "Create a filter profile with a temperature and/or humidity "
+                "band first (Filters ▸ Manage profiles). The out-of-tolerance "
+                "report uses a profile's limits as its tolerances.")
+            return None
+        if len(usable) == 1:
+            return usable[0]
+        names = [p.name for p in usable]
+        name, ok = QInputDialog.getItem(
+            self, "Choose profile",
+            "Build the out-of-tolerance report using which filter profile?",
+            names, 0, False)
+        if not ok:
+            return None
+        for p in usable:
+            if p.name == name:
+                return p
+        return None
+
     # ---- device / roster / maintenance dialogs -----------------------------
     def deviceSettings(self, checked=False):
         DeviceSettingsDialog(self, port=self._read_port()).exec()
@@ -1329,14 +1837,7 @@ class MainWindow(QMainWindow):
         AboutDialog(self).exec()
 
     def help(self, checked=False):
-        info_box(
-            self, "Help",
-            "Retrieve pulls logs off the DewK over serial; View from DB shows "
-            "stored readings for the date range and sensor filters. Filter "
-            "profiles (Filters menu) flag out-of-tolerance periods and gaps. "
-            "Use File ▸ Export to save to Excel, and Settings ▸ Preferences to "
-            "configure the serial port, units and data retention."
-        )
+        HelpDialog(self).exec()
 
     def progressbar_fill(self, fill):
         """Change status bar fill amount."""
