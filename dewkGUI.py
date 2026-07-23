@@ -6,6 +6,7 @@ from dewkdb import DewkDB, DewkDBError
 from dewkQuery import Query, DewkCommError
 from dewkInterpreter import Interpreter
 from dewkAnalysis import detect_events, events_to_rows, EVENT_COLUMNS, c_to_f
+from dewkSerialReset import reset_port, SerialResetError
 import configparser
 import sys
 import traceback
@@ -68,6 +69,53 @@ def warning_box(parent, title, text):
 
 def critical_box(parent, title, text):
     return message_box(parent, QMessageBox.Icon.Critical, title, text)
+
+
+def is_port_open_error(text):
+    """True if an error message looks like a wedged/blocked serial port.
+
+    These are the failures a device reset can fix: the USB-serial driver has
+    faulted ("not functioning" / error 31) or the port can't be opened.
+    """
+    text = (text or "").lower()
+    return any(marker in text for marker in (
+        "could not open serial port",
+        "cannot configure port",
+        "not functioning",
+        "permissionerror",
+        "access is denied",
+    ))
+
+
+def offer_port_reset(parent, port, error_text=None):
+    """Offer to re-enumerate a wedged COM port; return True if a reset succeeded.
+
+    Used both from the "Reset serial port" controls and automatically when a
+    connection fails with a port-open error. The actual reset needs admin
+    rights, so Windows shows a UAC prompt (handled inside reset_port).
+    """
+    if not port:
+        warning_box(parent, "No port",
+                    "No COM port is set. Choose one in Preferences first.")
+        return False
+    intro = f"{error_text}\n\n" if error_text else ""
+    answer = message_box(
+        parent, QMessageBox.Icon.Question, "Reset serial port",
+        f"{intro}Reset {port} now? This disables and re-enables the USB adapter "
+        f"— the software equivalent of unplugging and replugging it. Windows "
+        f"will ask for administrator permission.",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+    )
+    if answer != QMessageBox.StandardButton.Yes:
+        return False
+    try:
+        detail = reset_port(port)
+    except SerialResetError as e:
+        warning_box(parent, "Reset failed", str(e))
+        return False
+    info_box(parent, "Port reset", detail)
+    return True
 
 
 class PreferencesDialog(QDialog):
@@ -207,6 +255,13 @@ class PreferencesDialog(QDialog):
         test_btn = QPushButton("&Test connection")
         test_btn.clicked.connect(self._test_connection)
         button_row.addWidget(test_btn)
+        reset_btn = QPushButton("&Reset port")
+        reset_btn.setToolTip(
+            "Re-enumerate the USB adapter (software unplug/replug) if the port "
+            "is stuck with a “device not functioning” error. Needs admin (UAC)."
+        )
+        reset_btn.clicked.connect(self._reset_port)
+        button_row.addWidget(reset_btn)
         button_row.addStretch(1)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
@@ -245,7 +300,12 @@ class PreferencesDialog(QDialog):
             q = Query(overrides=values)
             q.connect()
         except DewkCommError as err:
-            warning_box(self, "Connection failed", str(err))
+            # A wedged port (driver faulted / can't open) is fixable by resetting
+            # the adapter, so offer that instead of a dead-end warning.
+            if is_port_open_error(str(err)):
+                offer_port_reset(self, values["port"], str(err))
+            else:
+                warning_box(self, "Connection failed", str(err))
             return
         except Exception as e:
             critical_box(self, "Connection error", f"Unexpected error:\n{e}")
@@ -268,6 +328,11 @@ class PreferencesDialog(QDialog):
         )
         if answer == QMessageBox.StandardButton.Save:
             self._save()
+
+    def _reset_port(self):
+        # Reset the port currently typed in the form (not necessarily saved yet),
+        # so a tech can recover a stuck adapter mid-configuration.
+        offer_port_reset(self, self.port_edit.currentText().strip())
 
     def _save(self):
         values = self._collect_values()
@@ -345,6 +410,16 @@ class MainWindow(QMainWindow):
             unit = "F"
         unit = unit.strip().upper()
         return unit if unit in ("F", "C") else "F"
+
+    def _read_port(self):
+        """Read the saved COM port from config.ini (empty string if unset)."""
+        config = configparser.ConfigParser()
+        config.optionxform = str
+        try:
+            config.read(self.CONFIG_FILE)
+            return config.get("default", "port", fallback="").strip()
+        except configparser.Error:
+            return ""
 
     def setupUI(self):
         self.setWindowTitle("The Dewk's Data Base Manager")
@@ -480,6 +555,11 @@ class MainWindow(QMainWindow):
         btn_action_restore.triggered.connect(self.onBtnActionRestore)
         btn_preferences = QAction("&Preferences", self)
         btn_preferences.triggered.connect(self.onBtnActionPreferencesClick)
+        btn_reset_port = QAction("&Reset serial port", self)
+        btn_reset_port.setStatusTip(
+            "Re-enumerate the USB serial adapter if the port is stuck (needs admin)."
+        )
+        btn_reset_port.triggered.connect(self.resetSerialPort)
         btn_about = QAction("&About", self)
         btn_about.triggered.connect(self.about)
         btn_help = QAction("&Help", self)
@@ -490,6 +570,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(btn_action_restore)
         settings_menu = menu.addMenu("&Settings")
         settings_menu.addAction(btn_preferences)
+        settings_menu.addAction(btn_reset_port)
         menu.addAction(btn_about)
         menu.addAction(btn_help)
 
@@ -526,6 +607,11 @@ class MainWindow(QMainWindow):
 
     def onBtnActionRestore(self, c):
         print("Restore Backup")
+
+    def resetSerialPort(self, c=None):
+        # Recover the saved port when it's wedged (e.g. after a failed run left
+        # the CH340 driver faulted). Offer_port_reset handles the empty-port case.
+        offer_port_reset(self, self._read_port())
 
     def about(self):
         info_box(self, "About", "The Dewk's Data Base Manager")
@@ -581,7 +667,11 @@ class MainWindow(QMainWindow):
         except DewkCommError as err:
             # Expected, reportable problem talking to the DewK.
             print(f"DewK communication error: {err}")
-            warning_box(self, "Could not retrieve data", str(err))
+            # If the port itself is wedged, offer to reset the adapter and retry.
+            if is_port_open_error(str(err)):
+                offer_port_reset(self, self._read_port(), str(err))
+            else:
+                warning_box(self, "Could not retrieve data", str(err))
             return None
 
         except Exception:
