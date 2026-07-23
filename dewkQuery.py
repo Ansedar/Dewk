@@ -193,27 +193,47 @@ class Query:
         return self.listen(blockSize, return_bytes=True)
 
     # ---- dump orchestration ------------------------------------------------
-    def dumpDewk(self, datarange):
-        """Pull the given date range into a .loo file and return its name."""
+    def dumpDewk(self, datarange, progress_cb=None, phase_cb=None):
+        """Pull the given date range into a .loo file and return its name.
+
+        Optional callbacks let a caller (e.g. the GUI's background job) show
+        progress without coupling this serial layer to Qt:
+            phase_cb(text)          -- coarse stage updates ("Connecting…").
+            progress_cb(done, total) -- per-block download progress.
+        Both are plain callables and default to None (no-ops), so the CLI and
+        tests are unaffected.
+        """
         from datetime import datetime
 
+        def _phase(text):
+            if phase_cb:
+                phase_cb(text)
+
+        def _progress(done, total):
+            if progress_cb:
+                progress_cb(done, total)
+
         try:
+            _phase("Connecting to the DewK…")
             self.connect()
 
+            _phase("Requesting data from the DewK…")
             self.open_data_range(datarange)
             tot_to_read = self.leftToRead()
             # Each block is up to 256 data bytes preceded by a short header.
             tot_blocks = math.ceil(tot_to_read / 256)
+            _progress(0, tot_blocks)
 
             filename = f'{datetime.now().strftime("%y%j%H%M%S")}.loo'
             with open(filename, 'bw') as dumpfile:
-                for _ in range(tot_blocks):
+                for i in range(tot_blocks):
                     self.nextBlock()
                     size = self.captureBlockSize()
                     self.removeheader()
                     data_block = self.readBlock(size)
                     if data_block:
                         dumpfile.write(data_block)
+                    _progress(i + 1, tot_blocks)
             return filename
         finally:
             self.close()

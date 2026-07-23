@@ -118,6 +118,42 @@ def offer_port_reset(parent, port, error_text=None):
     return True
 
 
+class JobSignals(QObject):
+    """Signals a background Job emits back to the GUI (main) thread."""
+    progress = pyqtSignal(int, int)   # (done, total) -> determinate progress bar
+    phase = pyqtSignal(str)           # coarse status text -> busy/marquee bar
+    result = pyqtSignal(object)       # the job function's return value
+    comm_error = pyqtSignal(str)      # a DewkCommError (expected, reportable)
+    error = pyqtSignal(str)           # unexpected failure (traceback text)
+
+
+class Job(QObject):
+    """Runs a callable on a worker thread and reports back through signals.
+
+    The callable receives the JobSignals so it can emit progress/phase updates
+    as it runs. It must NOT touch Qt widgets (they belong to the main thread)
+    nor the main-thread SQLite connection (sqlite3 connections are thread-bound
+    -- a worker opens its own DewkDB and closes it; see DewkDB.close()).
+    """
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+        self.signals = JobSignals()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            result = self.fn(self.signals)
+        except DewkCommError as err:
+            # Expected, reportable problem (serial/device/checksum).
+            self.signals.comm_error.emit(str(err))
+        except Exception:
+            self.signals.error.emit(traceback.format_exc())
+        else:
+            self.signals.result.emit(result)
+
+
 class PreferencesDialog(QDialog):
     """Edit the serial settings in config.ini and test the DewK connection.
 
@@ -391,11 +427,18 @@ class MainWindow(QMainWindow):
     def __init__(self, *args, **kwargs):
         super(MainWindow, self).__init__(*args, **kwargs)
         self.database = DewkDB()
+        # A worker thread can't reuse this main-thread sqlite3 connection, so it
+        # opens its own DewkDB(self._db_filename); WAL mode lets them coexist.
+        self._db_filename = self.database.filename
         self.dumpfilename = None
         # Active temperature unit ("F"/"C"); default Fahrenheit for the shop.
         self.temp_unit = self._read_temp_unit()
         # Which table is currently shown, so the unit toggle can re-render it.
         self._current_view = None
+        # Background-job state (see _start_job). Only one job runs at a time.
+        self._job_running = False
+        self._job = None
+        self._job_thread = None
         self.setupUI()
         self.init_statusbar()
 
@@ -574,6 +617,14 @@ class MainWindow(QMainWindow):
         menu.addAction(btn_about)
         menu.addAction(btn_help)
 
+        # Controls to disable while a background job runs, so a second job can't
+        # be launched on top of a running one (see _set_controls_enabled).
+        self._job_controls = [
+            retrieveData_btn, view_db_btn, find_events_btn,
+            self.unit_toggle, self.temperature_OOT_toggle,
+            self.humidity_OOT_toggle, btn_preferences, btn_reset_port,
+        ]
+
     def init_statusbar(self):
         self.progress_bar = QProgressBar()
         self.progress_bar.setGeometry(0, 0, 10, 15)
@@ -627,62 +678,170 @@ class MainWindow(QMainWindow):
             self.progress_bar.setHidden(False)
             self.progress_bar.setValue(fill)
 
+    # ---- background job runner ---------------------------------------------
+    # One reusable QThread runner backs every long operation (retrieve, view,
+    # find) so the window stays responsive instead of freezing. It uses the
+    # canonical QObject-worker + moveToThread pattern: the job callable runs on
+    # the worker thread and reports back through JobSignals, which Qt delivers
+    # as queued slot calls on the main (GUI) thread.
+    def _start_job(self, fn, on_result, *, busy_text="Working…",
+                   comm_error_port=None):
+        """Run fn(signals) on a worker thread; on_result(value) on the GUI thread.
+
+        busy_text        -- initial status shown while the bar sweeps.
+        comm_error_port  -- if a DewkCommError looks like a wedged port, offer to
+                            reset this port (mirrors the old inline retrieve UX).
+        """
+        if self._job_running:
+            info_box(self, "Please wait",
+                     "A task is already running. Let it finish before starting "
+                     "another.")
+            return
+
+        self._job_running = True
+        self._set_controls_enabled(False)
+        self._begin_progress(busy_text)
+
+        thread = QThread(self)
+        job = Job(fn)
+        job.moveToThread(thread)
+        thread.started.connect(job.run)
+
+        job.signals.progress.connect(self._on_job_progress)
+        job.signals.phase.connect(self._on_job_phase)
+        job.signals.result.connect(on_result)
+        job.signals.comm_error.connect(
+            lambda msg: self._on_job_comm_error(msg, comm_error_port))
+        job.signals.error.connect(self._on_job_error)
+
+        # Any terminal signal ends the thread. on_result / the error handlers are
+        # connected first, so (queued, connection-order delivery) they run before
+        # _on_job_done, which only tears the job state down.
+        job.signals.result.connect(thread.quit)
+        job.signals.comm_error.connect(thread.quit)
+        job.signals.error.connect(thread.quit)
+
+        thread.finished.connect(job.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._on_job_done)
+
+        # Keep references so neither is garbage-collected mid-run.
+        self._job = job
+        self._job_thread = thread
+        thread.start()
+
+    def _set_controls_enabled(self, enabled):
+        for control in self._job_controls:
+            control.setEnabled(enabled)
+
+    def _begin_progress(self, text):
+        """Show the status bar with a busy/marquee sweep and a message."""
+        self.statusLabel.setText(text)
+        self.progress_bar.setRange(0, 0)  # 0..0 == indeterminate marquee
+        self.progress_bar.setHidden(False)
+
+    @pyqtSlot(str)
+    def _on_job_phase(self, text):
+        """Coarse stage update: message + busy sweep (no known percentage)."""
+        self.statusLabel.setText(text)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setHidden(False)
+
+    @pyqtSlot(int, int)
+    def _on_job_progress(self, done, total):
+        """Per-block download progress: a real percentage when total is known."""
+        self.progress_bar.setHidden(False)
+        if total > 0:
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(done)
+            self.statusLabel.setText(
+                f"Downloading from the DewK… block {done} of {total}")
+        else:
+            self.progress_bar.setRange(0, 0)
+
+    @pyqtSlot()
+    def _on_job_done(self):
+        """Tear down after any job outcome. Does NOT set the status label —
+        on_result / the error handlers already ran and set the final message."""
+        self._job_running = False
+        self._job = None
+        self._job_thread = None
+        self._set_controls_enabled(True)
+        self.progress_bar.setHidden(True)
+        self.progress_bar.setRange(0, 100)
+
+    def _on_job_comm_error(self, msg, port):
+        """Expected device/serial problem: offer a reset for a wedged port."""
+        if port and is_port_open_error(msg):
+            offer_port_reset(self, port, msg)
+        else:
+            warning_box(self, "Could not complete the task", msg)
+        self.statusLabel.setText("Ready")
+
+    def _on_job_error(self, tb):
+        """Unexpected failure: show the traceback (copyable) and reset status."""
+        print(tb)
+        critical_box(self, "Unexpected error",
+                     "An unexpected error occurred.\n\n" + tb)
+        self.statusLabel.setText("Ready")
+
     # ---- device retrieval --------------------------------------------------
-    def retrieveData(self, c):
-        try:
-            print("Starting Dewk data retrieval...")
-            q = Query()
+    def retrieveData(self, c=None):
+        # Read the date range on the GUI thread (widgets belong here), then hand
+        # the actual download/interpret/store off to a worker thread.
+        dateStart = self.date_widget_start.date().toString("yyyy,M,d,0,0,0")
+        dateStop = self.date_widget_stop.date().toString("yyyy,M,d,0,0,0")
+        datarange = f"{dateStart},{dateStop}"
+        print(f"Requested Dewk date range: {datarange}")
 
-            dateStart = self.date_widget_start.date().toString("yyyy,M,d,0,0,0")
-            dateStop = self.date_widget_stop.date().toString("yyyy,M,d,0,0,0")
-            ss = f"{dateStart},{dateStop}"
-            print(f"Requested Dewk date range: {ss}")
+        self._start_job(
+            lambda signals: self._retrieve_job(signals, datarange),
+            self._retrieve_succeeded,
+            busy_text="Connecting to the DewK…",
+            comm_error_port=self._read_port(),
+        )
 
-            dumpfilename = q.dumpDewk(ss)
-            print(f"Dump filename returned by Query.dumpDewk(): {dumpfilename}")
+    def _retrieve_job(self, signals, datarange):
+        """Worker thread: download the dump, interpret it, store it.
 
-            with Interpreter(dumpfilename) as interpreter:
-                print("Checking dump file checksum...")
-                if not interpreter.is_data_intact(dumpfilename):
-                    warning_box(
-                        self, "Checksum failed",
-                        "Checksum failed. Please redownload the data."
-                    )
-                    return None
+        Opens its own DewkDB (sqlite3 connections are thread-bound). Returns a
+        small summary dict for _retrieve_succeeded to report on the GUI thread.
+        """
+        q = Query()
+        dumpfilename = q.dumpDewk(
+            datarange,
+            progress_cb=signals.progress.emit,
+            phase_cb=signals.phase.emit,
+        )
 
-                print("Checksum passed. Interpreting...")
-                interpreter.start()
-                print("Storing interpreted data into the database...")
-                rows_stored = self.database.store_blocks(interpreter.to_db_blocks())
+        signals.phase.emit("Verifying and interpreting data…")
+        with Interpreter(dumpfilename) as interpreter:
+            if not interpreter.is_data_intact(dumpfilename):
+                raise DewkCommError(
+                    "Checksum failed on the downloaded data. "
+                    "Please try retrieving again.")
+            interpreter.start()
 
-            print(f"Stored {rows_stored} reading rows (duplicates ignored).")
-            info_box(
-                self, "Retrieve complete",
-                f"Data retrieved, interpreted and stored successfully.\n\n"
-                f"Dump file: {dumpfilename}\n"
-                f"Reading rows offered to DB: {rows_stored} (existing duplicates ignored)."
-            )
-            return dumpfilename
+            signals.phase.emit("Storing readings…")
+            db = DewkDB(self._db_filename)
+            try:
+                rows_stored = db.store_blocks(interpreter.to_db_blocks())
+            finally:
+                db.close()
 
-        except DewkCommError as err:
-            # Expected, reportable problem talking to the DewK.
-            print(f"DewK communication error: {err}")
-            # If the port itself is wedged, offer to reset the adapter and retry.
-            if is_port_open_error(str(err)):
-                offer_port_reset(self, self._read_port(), str(err))
-            else:
-                warning_box(self, "Could not retrieve data", str(err))
-            return None
+        return {"dump": dumpfilename, "rows": rows_stored}
 
-        except Exception:
-            print("Unexpected error while retrieving Dewk data:")
-            tb = traceback.format_exc()
-            print(tb)
-            critical_box(
-                self, "Unexpected error",
-                "An unexpected error occurred while retrieving data.\n\n" + tb
-            )
-            return None
+    @pyqtSlot(object)
+    def _retrieve_succeeded(self, res):
+        self.dumpfilename = res["dump"]
+        self.statusLabel.setText("Ready")
+        info_box(
+            self, "Retrieve complete",
+            f"Data retrieved, interpreted and stored successfully.\n\n"
+            f"Dump file: {res['dump']}\n"
+            f"Reading rows offered to DB: {res['rows']} "
+            f"(existing duplicates ignored)."
+        )
 
     # ---- shared helpers ----------------------------------------------------
     def _range_bounds(self):
@@ -751,23 +910,36 @@ class MainWindow(QMainWindow):
 
     # ---- table buttons -----------------------------------------------------
     def viewDBBtn(self, c=None):
-        self.statusLabel.setText("Collecting data from database...")
+        # Capture the query inputs on the GUI thread; the DB read runs in a
+        # worker (which opens its own DewkDB — connections are thread-bound).
         self._current_view = "readings"
         start, end = self._range_bounds()
         nickname, serial = self._sensor_filters()
+        db_filename = self._db_filename
 
-        cursor = self.database.get_readings(start, end, nickname, serial)
-        data = self.database.get_all_data_lines(cursor)
+        def job(signals):
+            db = DewkDB(db_filename)
+            try:
+                cursor = db.get_readings(start, end, nickname, serial)
+                return db.get_all_data_lines(cursor)
+            finally:
+                db.close()
+
+        self._start_job(job, self._readings_loaded,
+                        busy_text="Collecting data from database…")
+
+    @pyqtSlot(object)
+    def _readings_loaded(self, data):
         self._show_table(self._display_readings(data), self._reading_headers())
-
         self.statusLabel.setText(f"Ready — {len(data)} reading(s)")
 
     def findEventsBtn(self, c=None):
-        self.statusLabel.setText("Analyzing readings...")
         self._current_view = "events"
         start, end = self._range_bounds()
         nickname, serial = self._sensor_filters()
 
+        # Validate the tolerances on the GUI thread so a bad entry is reported
+        # immediately without spinning up a worker.
         try:
             temp_limits = None
             if self.temperature_OOT_toggle.isChecked():
@@ -778,17 +950,29 @@ class MainWindow(QMainWindow):
                 hum_limits = self._read_limits(
                     self.humidity_OOT_min, self.humidity_OOT_max)
         except ValueError as err:
-            self.statusLabel.setText("Ready")
             warning_box(self, "Invalid tolerance", str(err))
             return
 
-        cursor = self.database.get_readings(start, end, nickname, serial)
-        rows = self.database.get_all_data_lines(cursor)
-        # temp_limits are typed in the active unit; detect_events converts them
-        # to stored °C for comparison and reports the event in that unit.
-        events = detect_events(rows, temp_limits=temp_limits,
-                               hum_limits=hum_limits, temp_unit=self.temp_unit)
+        unit = self.temp_unit
+        db_filename = self._db_filename
 
+        def job(signals):
+            db = DewkDB(db_filename)
+            try:
+                cursor = db.get_readings(start, end, nickname, serial)
+                rows = db.get_all_data_lines(cursor)
+            finally:
+                db.close()
+            # temp_limits are typed in the active unit; detect_events converts
+            # them to stored °C for comparison and reports events in that unit.
+            return detect_events(rows, temp_limits=temp_limits,
+                                 hum_limits=hum_limits, temp_unit=unit)
+
+        self._start_job(job, self._events_loaded,
+                        busy_text="Analyzing readings…")
+
+    @pyqtSlot(object)
+    def _events_loaded(self, events):
         self._show_table(events_to_rows(events), list(EVENT_COLUMNS))
         self.statusLabel.setText(f"Ready — {len(events)} event(s) found")
 
