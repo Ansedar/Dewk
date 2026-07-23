@@ -26,6 +26,15 @@ EVENT_COLUMNS = (
     "Sensor ID", "Serial", "Ch", "Event", "Start", "End", "Duration", "Detail",
 )
 
+# OOT reason codes for the deviation-chart report (match dewkXLSXFormatter).
+REASON_HIGH_TEMP = "HIGH_TEMP"
+REASON_LOW_TEMP = "LOW_TEMP"
+REASON_HIGH_HUM = "HIGH_HUM"
+REASON_LOW_HUM = "LOW_HUM"
+
+# Column order of the rows produced by oot_readings() / the export report.
+OOT_COLUMNS = ("Serial", "Date", "Time", "Temperature", "Humidity", "Reason")
+
 _TS_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -206,3 +215,58 @@ def events_to_rows(events):
             e["detail"],
         ])
     return rows
+
+
+def oot_readings(rows, temp_limits=None, hum_limits=None, temp_unit="C"):
+    """Return one report row per reading that is out of tolerance.
+
+    Unlike detect_events (which groups OOT readings into contiguous runs), this
+    lists every offending reading individually -- the form SHOP 670's deviation
+    chart expects (see dewkXLSXFormatter.getOOTRows).
+
+    rows        : reading rows in DewkDB.READING_COLUMNS order.
+    temp_limits : (low, high) temperature tolerance in `temp_unit`, or None to
+                  skip temperature checks.
+    hum_limits  : (low, high) humidity tolerance in %, or None to skip.
+    temp_unit   : "C" or "F" -- the unit temp_limits are given in and that the
+                  reported temperature values are shown in (readings are stored
+                  in °C).
+
+    Each returned row is a dict:
+        {serial, date, time, temperature, humidity, reasons}
+    with temperature in temp_unit, humidity in %, and reasons a list of
+    HIGH_TEMP / LOW_TEMP / HIGH_HUM / LOW_HUM. Rows are sorted by
+    (serial, timestamp).
+    """
+    to_display = c_to_f if temp_unit == "F" else (lambda c: c)
+
+    out = []
+    for row in sorted(rows, key=lambda r: (r[SERIAL], _parse_ts(r[TS]))):
+        temp = to_display(row[TEMPERATURE]) if row[TEMPERATURE] is not None else None
+        hum = row[HUMIDITY]
+
+        reasons = []
+        if temp_limits is not None and temp is not None:
+            if temp > temp_limits[1]:
+                reasons.append(REASON_HIGH_TEMP)
+            elif temp < temp_limits[0]:
+                reasons.append(REASON_LOW_TEMP)
+        if hum_limits is not None and hum is not None:
+            if hum > hum_limits[1]:
+                reasons.append(REASON_HIGH_HUM)
+            elif hum < hum_limits[0]:
+                reasons.append(REASON_LOW_HUM)
+
+        if not reasons:
+            continue
+
+        ts = _parse_ts(row[TS])
+        out.append({
+            "serial": row[SERIAL],
+            "date": ts.strftime("%Y-%m-%d"),
+            "time": ts.strftime("%H:%M:%S"),
+            "temperature": temp,
+            "humidity": hum,
+            "reasons": reasons,
+        })
+    return out
