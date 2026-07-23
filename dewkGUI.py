@@ -1,20 +1,716 @@
-
+from PyQt6.QtGui import *
+from PyQt6.QtWidgets import *
+from PyQt6.QtCore import *
+from tableModel import TableModel
+from dewkdb import DewkDB, DewkDBError
+from dewkQuery import Query, DewkCommError
+from dewkInterpreter import Interpreter
+from dewkAnalysis import detect_events, events_to_rows, EVENT_COLUMNS, c_to_f
+import configparser
 import sys
-from PyQt6 import QtGui, QtWidgets
-from testGUI import MainWindow
+import traceback
+
+# Human-friendly headers for the readings table (order matches
+# DewkDB.READING_COLUMNS / DewkDB.get_readings()). The temperature column label
+# depends on the active unit, so it is filled in by MainWindow._reading_headers().
+READING_HEADERS = ["Timestamp", "Instrument", "Ch", "Sensor ID", "Serial",
+                   "Temp {unit}", "Humidity %", "Interval s"]
+
+# Index of the temperature column within a reading row / READING_HEADERS.
+TEMP_COLUMN = 5
 
 
-class dewkGUI(MainWindow):
+def message_box(parent, icon, title, text,
+                buttons=QMessageBox.StandardButton.Ok, default=None):
+    """Show a message box that also has a Copy button.
+
+    QMessageBox has no built-in way to copy its text, which makes reporting
+    errors (like serial failures) painful. This adds a "Copy" button that puts
+    the message on the clipboard; because any QMessageBox button closes the
+    dialog, clicking Copy simply reopens it (with a "Copied" hint) so the user
+    can then dismiss it normally. The text is also selectable directly.
+
+    Returns the StandardButton the user finally clicked (Copy never returns).
+    """
+    box = QMessageBox(parent)
+    box.setIcon(icon)
+    box.setWindowTitle(title)
+    box.setText(text)
+    box.setStandardButtons(buttons)
+    if default is not None:
+        box.setDefaultButton(default)
+    box.setTextInteractionFlags(
+        Qt.TextInteractionFlag.TextSelectableByMouse
+        | Qt.TextInteractionFlag.TextSelectableByKeyboard
+    )
+    copy_btn = box.addButton("Copy", QMessageBox.ButtonRole.ActionRole)
+    copy_btn.setToolTip("Copy this message to the clipboard")
+
+    while True:
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is copy_btn:
+            QApplication.clipboard().setText(text)
+            copy_btn.setText("Copied ✓")
+            continue
+        if clicked is None:  # closed via window X or Escape
+            return QMessageBox.StandardButton.NoButton
+        return box.standardButton(clicked)
+
+
+def info_box(parent, title, text):
+    return message_box(parent, QMessageBox.Icon.Information, title, text)
+
+
+def warning_box(parent, title, text):
+    return message_box(parent, QMessageBox.Icon.Warning, title, text)
+
+
+def critical_box(parent, title, text):
+    return message_box(parent, QMessageBox.Icon.Critical, title, text)
+
+
+class PreferencesDialog(QDialog):
+    """Edit the serial settings in config.ini and test the DewK connection.
+
+    The COM port must match the port the DewK is physically connected to; the
+    port picker is populated from the ports the OS currently reports so the tech
+    can pick the right one. "Test connection" opens the port and checks the
+    device responds *using the values currently on screen* (via Query's override
+    hook) without needing to save first.
+    """
+
+    CONFIG_FILE = "config.ini"
+    SECTION = "default"
+
+    # Editable serial parameters shown in the form.
+    PARITY_OPTIONS = ["N", "E", "O", "M", "S"]      # None/Even/Odd/Mark/Space
+    BYTESIZE_OPTIONS = ["5", "6", "7", "8"]
+    STOPBITS_OPTIONS = ["1", "2"]
+    BAUD_OPTIONS = ["1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200"]
+
+    # Default temperature unit choices: label shown to the tech -> config value.
+    UNIT_OPTIONS = [("Fahrenheit (°F)", "F"), ("Celsius (°C)", "C")]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Preferences")
+        self.setMinimumWidth(340)
+        self._cfg = self._read_config()
+        self._build_form()
+
+    # ---- config read -------------------------------------------------------
+    def _read_config(self):
+        config = configparser.ConfigParser()
+        config.optionxform = str  # preserve camelCase keys (biteSize, timeOut, ...)
+        config.read(self.CONFIG_FILE)
+        if config.has_section(self.SECTION):
+            return dict(config[self.SECTION])
+        return {}
+
+    def _available_ports(self):
+        try:
+            from serial.tools import list_ports
+            return list(list_ports.comports())
+        except Exception:
+            return []
+
+    # ---- form --------------------------------------------------------------
+    def _build_form(self):
+        layout = QVBoxLayout(self)
+
+        hint = QLabel(
+            "The <b>port</b> must be the COM port the DewK is connected to. "
+            "“Test connection” checks the values on screen; “Save” is what makes "
+            "them stick — <b>Retrieve from Dewk uses the saved settings</b>, so "
+            "test, then save."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+
+        # --- Display ---------------------------------------------------------
+        display_label = QLabel("<b>Display</b>")
+        form.addRow(display_label)
+
+        # Default temperature unit. Stored as "F"/"C"; shown with friendly labels.
+        self.unit_edit = QComboBox()
+        for label, _value in self.UNIT_OPTIONS:
+            self.unit_edit.addItem(label)
+        current_unit = self._cfg.get("tempUnit", "F").strip().upper()
+        for i, (_label, value) in enumerate(self.UNIT_OPTIONS):
+            if value == current_unit:
+                self.unit_edit.setCurrentIndex(i)
+                break
+        self.unit_edit.setToolTip(
+            "Unit used to display temperatures and to read the temperature "
+            "tolerance you type in the main window."
+        )
+        form.addRow("Default temp unit", self.unit_edit)
+
+        # --- Serial connection ----------------------------------------------
+        form.addRow(QLabel("<b>Serial connection</b>"))
+
+        # Port: editable combo pre-filled with detected ports.
+        self.port_edit = QComboBox()
+        self.port_edit.setEditable(True)
+        current_port = self._cfg.get("port", "")
+        seen = set()
+        for p in self._available_ports():
+            self.port_edit.addItem(p.device)
+            idx = self.port_edit.count() - 1
+            if p.description:
+                self.port_edit.setItemData(idx, p.description, Qt.ItemDataRole.ToolTipRole)
+            seen.add(p.device)
+        if current_port and current_port not in seen:
+            self.port_edit.addItem(current_port)
+        self.port_edit.setCurrentText(current_port)
+        form.addRow("Port", self.port_edit)
+
+        self.baud_edit = QComboBox()
+        self.baud_edit.setEditable(True)
+        self.baud_edit.addItems(self.BAUD_OPTIONS)
+        self.baud_edit.setCurrentText(self._cfg.get("baud", "9600"))
+        form.addRow("Baud", self.baud_edit)
+
+        self.parity_edit = QComboBox()
+        self.parity_edit.addItems(self.PARITY_OPTIONS)
+        self.parity_edit.setCurrentText(self._cfg.get("parity", "N"))
+        form.addRow("Parity", self.parity_edit)
+
+        self.bytesize_edit = QComboBox()
+        self.bytesize_edit.addItems(self.BYTESIZE_OPTIONS)
+        self.bytesize_edit.setCurrentText(self._cfg.get("biteSize", "8"))
+        form.addRow("Data bits", self.bytesize_edit)
+
+        self.stopbits_edit = QComboBox()
+        self.stopbits_edit.addItems(self.STOPBITS_OPTIONS)
+        self.stopbits_edit.setCurrentText(self._cfg.get("stopBits", "1"))
+        form.addRow("Stop bits", self.stopbits_edit)
+
+        self.timeout_edit = QLineEdit(self._cfg.get("timeOut", "10"))
+        form.addRow("Timeout (s)", self.timeout_edit)
+
+        self.xonoff_edit = QCheckBox("Software flow control (XON/XOFF)")
+        self.xonoff_edit.setChecked(self._as_bool(self._cfg.get("xOnOff", "0")))
+        form.addRow("", self.xonoff_edit)
+
+        self.rtscts_edit = QCheckBox("Hardware flow control (RTS/CTS)")
+        self.rtscts_edit.setChecked(self._as_bool(self._cfg.get("rtscts", "0")))
+        form.addRow("", self.rtscts_edit)
+
+        layout.addLayout(form)
+
+        # Buttons: Test on the left, Save/Cancel on the right.
+        button_row = QHBoxLayout()
+        test_btn = QPushButton("&Test connection")
+        test_btn.clicked.connect(self._test_connection)
+        button_row.addWidget(test_btn)
+        button_row.addStretch(1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        button_row.addWidget(buttons)
+        layout.addLayout(button_row)
+
+    @staticmethod
+    def _as_bool(value):
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+    def _collect_values(self):
+        """Gather the on-screen settings as config-style string values."""
+        return {
+            "tempUnit": self.UNIT_OPTIONS[self.unit_edit.currentIndex()][1],
+            "port": self.port_edit.currentText().strip(),
+            "baud": self.baud_edit.currentText().strip(),
+            "parity": self.parity_edit.currentText().strip(),
+            "biteSize": self.bytesize_edit.currentText().strip(),
+            "stopBits": self.stopbits_edit.currentText().strip(),
+            "timeOut": self.timeout_edit.text().strip(),
+            "xOnOff": "1" if self.xonoff_edit.isChecked() else "0",
+            "rtscts": "1" if self.rtscts_edit.isChecked() else "0",
+        }
+
+    # ---- actions -----------------------------------------------------------
+    def _test_connection(self):
+        values = self._collect_values()
+        if not values["port"]:
+            warning_box(self, "No port", "Enter or select a COM port first.")
+            return
+        q = None
+        try:
+            q = Query(overrides=values)
+            q.connect()
+        except DewkCommError as err:
+            warning_box(self, "Connection failed", str(err))
+            return
+        except Exception as e:
+            critical_box(self, "Connection error", f"Unexpected error:\n{e}")
+            return
+        finally:
+            # Always release the (exclusive) port so the next open — Retrieve or
+            # another test — isn't blocked by a leftover handle.
+            if q is not None:
+                q.close()
+
+        # The test used the on-screen values, but Retrieve reads the saved
+        # config. Offer to save now so the settings that just worked are the
+        # ones actually used, avoiding a successful test then a failed grab.
+        answer = message_box(
+            self, QMessageBox.Icon.Question, "Connection OK",
+            f"The DewK responded on {values['port']}.\n\n"
+            "Save these settings now so “Retrieve from Dewk” uses them?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Save,
+        )
+        if answer == QMessageBox.StandardButton.Save:
+            self._save()
+
+    def _save(self):
+        values = self._collect_values()
+        try:
+            self._write_config(values)
+        except OSError as e:
+            critical_box(self, "Could not save", str(e))
+            return
+        self.accept()
+
+    def _write_config(self, values):
+        """Update the managed keys in the [default] section in place.
+
+        Line-based on purpose: it preserves the comments and layout in
+        config.ini instead of rewriting the file with configparser.
+        """
+        try:
+            with open(self.CONFIG_FILE, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            lines = [f"[{self.SECTION}]\n"]
+
+        remaining = dict(values)
+        out = []
+        in_section = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                # Leaving the target section: flush any keys we never found.
+                if in_section and remaining:
+                    out.extend(f"{k} = {v}\n" for k, v in remaining.items())
+                    remaining = {}
+                in_section = (stripped == f"[{self.SECTION}]")
+                out.append(line)
+                continue
+            if in_section and not stripped.startswith(("#", ";")) and "=" in line:
+                key = line.split("=", 1)[0].strip()
+                if key in remaining:
+                    out.append(f"{key} = {remaining.pop(key)}\n")
+                    continue
+            out.append(line)
+
+        if remaining:
+            if not in_section:
+                out.append(f"[{self.SECTION}]\n")
+            out.extend(f"{k} = {v}\n" for k, v in remaining.items())
+
+        with open(self.CONFIG_FILE, "w", encoding="utf-8") as f:
+            f.writelines(out)
+
+
+class MainWindow(QMainWindow):
+
+    CONFIG_FILE = "config.ini"
+
     def __init__(self, *args, **kwargs):
-        super(dewkGUI, self).__init__(*args, *kwargs)
-        
-        
-        
+        super(MainWindow, self).__init__(*args, **kwargs)
+        self.database = DewkDB()
+        self.dumpfilename = None
+        # Active temperature unit ("F"/"C"); default Fahrenheit for the shop.
+        self.temp_unit = self._read_temp_unit()
+        # Which table is currently shown, so the unit toggle can re-render it.
+        self._current_view = None
+        self.setupUI()
+        self.init_statusbar()
+
+    def _read_temp_unit(self):
+        """Read the default temperature unit from config.ini (default 'F')."""
+        config = configparser.ConfigParser()
+        config.optionxform = str
+        try:
+            config.read(self.CONFIG_FILE)
+            unit = config.get("default", "tempUnit", fallback="F")
+        except configparser.Error:
+            unit = "F"
+        unit = unit.strip().upper()
+        return unit if unit in ("F", "C") else "F"
+
+    def setupUI(self):
+        self.setWindowTitle("The Dewk's Data Base Manager")
+
+        ##      Retrieve from device
+        retrieveData_btn = QPushButton("&Retrieve from Dewk")
+        retrieveData_btn.setToolTip('retrieveData_btn -> retrieveData()')
+        retrieveData_btn.clicked.connect(self.retrieveData)
+        ##      View from DB
+        view_db_btn = QPushButton("View from &DB")
+        view_db_btn.clicked.connect(self.viewDBBtn)
+        ##      Temperature unit toggle (°F <-> °C)
+        self.unit_toggle = QPushButton()
+        self.unit_toggle.setToolTip(
+            "Switch the temperature unit for the table and the tolerance you type."
+        )
+        self.unit_toggle.clicked.connect(self.toggleUnit)
+        self.unit_toggle.setMaximumWidth(140)
+        self.unit_toggle.setMinimumWidth(140)
+        self._refresh_unit_toggle()
+        ##      Find events (OOT / gaps report)
+        find_events_btn = QPushButton("Find &events")
+        find_events_btn.setToolTip(
+            "Report out-of-tolerance periods and reading gaps in the selected range."
+        )
+        find_events_btn.clicked.connect(self.findEventsBtn)
+        find_events_btn.setMaximumWidth(140)
+        find_events_btn.setMinimumWidth(140)
+
+        ##      Sensor filters (optional; blank = any)
+        self.filter_nickname = QLineEdit(self)
+        self.filter_nickname.setPlaceholderText("Sensor ID")
+        self.filter_nickname.setMaximumWidth(140)
+        self.filter_nickname.setMinimumWidth(140)
+        self.filter_serial = QLineEdit(self)
+        self.filter_serial.setPlaceholderText("Serial number")
+        self.filter_serial.setMaximumWidth(140)
+        self.filter_serial.setMinimumWidth(140)
+
+        ##      Date range
+        self.date_widget_start = QDateTimeEdit(QDateTime.currentDateTime(), self)
+        self.date_widget_start.setCalendarPopup(True)
+        self.date_widget_start.setToolTip("Beginning of time range")
+        self.date_widget_start.setDisplayFormat("dd MMM yyyy hh:mm")
+        self.date_widget_start.setMaximumWidth(140)
+        self.date_widget_start.setMinimumWidth(140)
+        self.date_widget_stop = QDateTimeEdit(QDateTime.currentDateTime(), self)
+        self.date_widget_stop.setCalendarPopup(True)
+        self.date_widget_stop.setToolTip("End of time range")
+        self.date_widget_stop.setDisplayFormat("dd MMM yyyy hh:mm")
+        self.date_widget_stop.setMaximumWidth(140)
+        self.date_widget_stop.setMinimumWidth(140)
+
+        retrieveData_btn.setMaximumWidth(140)
+        retrieveData_btn.setMinimumWidth(140)
+        view_db_btn.setMaximumWidth(140)
+        view_db_btn.setMinimumWidth(140)
+
+        ##      OOT tolerance toggles + min/max entry
+        self.temperature_OOT_toggle = QPushButton("Temperature OOT")
+        self.temperature_OOT_toggle.setCheckable(True)
+        self.temperature_OOT_toggle.setToolTip("Flag temperatures outside min/max")
+        self.temperature_OOT_toggle.setMaximumWidth(140)
+        self.temperature_OOT_toggle.setMinimumWidth(140)
+        self.humidity_OOT_toggle = QPushButton("Humidity OOT")
+        self.humidity_OOT_toggle.setCheckable(True)
+        self.humidity_OOT_toggle.setToolTip("Flag humidity outside min/max")
+        self.humidity_OOT_toggle.setMaximumWidth(140)
+        self.humidity_OOT_toggle.setMinimumWidth(140)
+
+        self.temperature_OOT_min = QLineEdit(self)
+        self.temperature_OOT_min.setPlaceholderText("min")
+        self.temperature_OOT_min.setMaximumWidth(70)
+        self.temperature_OOT_min.setMinimumWidth(70)
+        self.temperature_OOT_max = QLineEdit(self)
+        self.temperature_OOT_max.setPlaceholderText("max")
+        self.temperature_OOT_max.setMaximumWidth(70)
+        self.temperature_OOT_max.setMinimumWidth(70)
+
+        self.humidity_OOT_min = QLineEdit(self)
+        self.humidity_OOT_min.setPlaceholderText("min")
+        self.humidity_OOT_min.setMaximumWidth(70)
+        self.humidity_OOT_min.setMinimumWidth(70)
+        self.humidity_OOT_max = QLineEdit(self)
+        self.humidity_OOT_max.setPlaceholderText("max")
+        self.humidity_OOT_max.setMaximumWidth(70)
+        self.humidity_OOT_max.setMinimumWidth(70)
+
+        ##      Layout: left control panel
+        lr_split = QHBoxLayout()
+        left_side_layout = QVBoxLayout()
+        left_side_layout.addWidget(self.date_widget_start)
+        left_side_layout.addWidget(self.date_widget_stop)
+        left_side_layout.addWidget(retrieveData_btn)
+        left_side_layout.addWidget(self.filter_nickname)
+        left_side_layout.addWidget(self.filter_serial)
+
+        temperature_OOT_layout = QHBoxLayout()
+        temperature_OOT_layout.addWidget(self.temperature_OOT_min)
+        temperature_OOT_layout.addWidget(self.temperature_OOT_max)
+        humidity_OOT_layout = QHBoxLayout()
+        humidity_OOT_layout.addWidget(self.humidity_OOT_min)
+        humidity_OOT_layout.addWidget(self.humidity_OOT_max)
+
+        left_side_layout.addWidget(self.unit_toggle)
+        left_side_layout.addWidget(self.temperature_OOT_toggle)
+        left_side_layout.addLayout(temperature_OOT_layout)
+        left_side_layout.addWidget(self.humidity_OOT_toggle)
+        left_side_layout.addLayout(humidity_OOT_layout)
+
+        left_side_layout.addWidget(view_db_btn)
+        left_side_layout.addWidget(find_events_btn)
+        left_side_layout.addStretch(1)
+        left_side_layout.setContentsMargins(0, 0, 0, 0)
+
+        ##      Layout: right table view
+        self.data_view = QTableView()
+        self.model = TableModel([], self._reading_headers())
+        self.data_view.setModel(self.model)
+        self.data_view.horizontalHeader().setStretchLastSection(True)
+
+        lr_split.addLayout(left_side_layout)
+        lr_split.addWidget(self.data_view)
+        central_widget = QWidget()
+        central_widget.setLayout(lr_split)
+        self.setCentralWidget(central_widget)
+
+        ##      Menu bar
+        btn_action_bkup = QAction("&Back up data base", self)
+        btn_action_bkup.setStatusTip("Exports DB to path of choice.")
+        btn_action_bkup.triggered.connect(self.onBtnActionFileClick)
+        btn_action_restore = QAction("&Restore data base", self)
+        btn_action_restore.triggered.connect(self.onBtnActionRestore)
+        btn_preferences = QAction("&Preferences", self)
+        btn_preferences.triggered.connect(self.onBtnActionPreferencesClick)
+        btn_about = QAction("&About", self)
+        btn_about.triggered.connect(self.about)
+        btn_help = QAction("&Help", self)
+        btn_help.triggered.connect(self.help)
+        menu = self.menuBar()
+        file_menu = menu.addMenu("&File")
+        file_menu.addAction(btn_action_bkup)
+        file_menu.addAction(btn_action_restore)
+        settings_menu = menu.addMenu("&Settings")
+        settings_menu.addAction(btn_preferences)
+        menu.addAction(btn_about)
+        menu.addAction(btn_help)
+
+    def init_statusbar(self):
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setGeometry(0, 0, 10, 15)
+        self.statusLabel = QLabel("Ready")
+        self.status = QStatusBar()
+        self.status.addWidget(self.statusLabel)
+        self.setStatusBar(self.status)
+        self.progress_bar.setHidden(True)
+        self.status.addPermanentWidget(self.progress_bar)
+
+    # ---- menu handlers -----------------------------------------------------
+    def onBtnActionFileClick(self, c):
+        print("click: ", c)
+        # TODO: DB backup to a chosen path.
+
+    def onBtnActionPreferencesClick(self, c):
+        # Edit config.ini (COM port, baud, parity, timeout, flow control) and
+        # test the DewK connection from within the GUI. config.ini is git-ignored
+        # because it is machine-specific, so each tech configures their serial
+        # settings here rather than editing the file by hand.
+        # TODO (later): also expose DB path/filename and DewK device settings
+        # (sensor nicknames, reader options) via serialized messages to the 1620.
+        dialog = PreferencesDialog(self)
+        if dialog.exec():
+            # Adopt the (possibly changed) default unit and re-render.
+            new_unit = self._read_temp_unit()
+            if new_unit != self.temp_unit:
+                self.temp_unit = new_unit
+                self._refresh_unit_toggle()
+                self._rerender_current_view()
+
+    def onBtnActionRestore(self, c):
+        print("Restore Backup")
+
+    def about(self):
+        info_box(self, "About", "The Dewk's Data Base Manager")
+
+    def help(self):
+        print("help")
+
+    def progressbar_fill(self, fill):
+        """Change status bar fill amount."""
+        if fill <= 0:
+            self.progress_bar.setHidden(True)
+        else:
+            self.progress_bar.setHidden(False)
+            self.progress_bar.setValue(fill)
+
+    # ---- device retrieval --------------------------------------------------
+    def retrieveData(self, c):
+        try:
+            print("Starting Dewk data retrieval...")
+            q = Query()
+
+            dateStart = self.date_widget_start.date().toString("yyyy,M,d,0,0,0")
+            dateStop = self.date_widget_stop.date().toString("yyyy,M,d,0,0,0")
+            ss = f"{dateStart},{dateStop}"
+            print(f"Requested Dewk date range: {ss}")
+
+            dumpfilename = q.dumpDewk(ss)
+            print(f"Dump filename returned by Query.dumpDewk(): {dumpfilename}")
+
+            with Interpreter(dumpfilename) as interpreter:
+                print("Checking dump file checksum...")
+                if not interpreter.is_data_intact(dumpfilename):
+                    warning_box(
+                        self, "Checksum failed",
+                        "Checksum failed. Please redownload the data."
+                    )
+                    return None
+
+                print("Checksum passed. Interpreting...")
+                interpreter.start()
+                print("Storing interpreted data into the database...")
+                rows_stored = self.database.store_blocks(interpreter.to_db_blocks())
+
+            print(f"Stored {rows_stored} reading rows (duplicates ignored).")
+            info_box(
+                self, "Retrieve complete",
+                f"Data retrieved, interpreted and stored successfully.\n\n"
+                f"Dump file: {dumpfilename}\n"
+                f"Reading rows offered to DB: {rows_stored} (existing duplicates ignored)."
+            )
+            return dumpfilename
+
+        except DewkCommError as err:
+            # Expected, reportable problem talking to the DewK.
+            print(f"DewK communication error: {err}")
+            warning_box(self, "Could not retrieve data", str(err))
+            return None
+
+        except Exception:
+            print("Unexpected error while retrieving Dewk data:")
+            tb = traceback.format_exc()
+            print(tb)
+            critical_box(
+                self, "Unexpected error",
+                "An unexpected error occurred while retrieving data.\n\n" + tb
+            )
+            return None
+
+    # ---- shared helpers ----------------------------------------------------
+    def _range_bounds(self):
+        """Return (start, end) as 'yyyy-MM-dd HH:mm:ss' from the date widgets."""
+        fmt = "yyyy-MM-dd HH:mm:ss"
+        return (self.date_widget_start.dateTime().toString(fmt),
+                self.date_widget_stop.dateTime().toString(fmt))
+
+    def _sensor_filters(self):
+        """Return (nickname, serial) filter strings, or None when left blank."""
+        nickname = self.filter_nickname.text().strip() or None
+        serial = self.filter_serial.text().strip() or None
+        return nickname, serial
+
+    def _show_table(self, data, headers):
+        self.model = TableModel(data, headers)
+        self.data_view.setModel(self.model)
+
+    # ---- temperature unit --------------------------------------------------
+    def _unit_symbol(self):
+        return "°F" if self.temp_unit == "F" else "°C"
+
+    def _reading_headers(self):
+        """READING_HEADERS with the temperature column labelled for the unit."""
+        return [h.format(unit=self._unit_symbol()) for h in READING_HEADERS]
+
+    def _refresh_unit_toggle(self):
+        """Relabel the toggle to show the unit it will switch to."""
+        self.unit_toggle.setText(f"Units: {self._unit_symbol()}")
+
+    def toggleUnit(self, c=None):
+        self.temp_unit = "C" if self.temp_unit == "F" else "F"
+        self._refresh_unit_toggle()
+        self._rerender_current_view()
+
+    def _rerender_current_view(self):
+        """Re-run whichever table was last shown so it reflects the unit."""
+        if self._current_view == "readings":
+            self.viewDBBtn()
+        elif self._current_view == "events":
+            self.findEventsBtn()
+
+    def _display_readings(self, rows):
+        """Copy reading rows, converting the temperature column to the unit."""
+        if self.temp_unit != "F":
+            return rows
+        out = []
+        for row in rows:
+            row = list(row)
+            if row[TEMP_COLUMN] is not None:
+                row[TEMP_COLUMN] = c_to_f(row[TEMP_COLUMN])
+            out.append(row)
+        return out
+
+    @staticmethod
+    def _read_limits(min_edit, max_edit):
+        """Parse numeric (low, high) tolerance from two line edits."""
+        try:
+            low = float(min_edit.text())
+            high = float(max_edit.text())
+        except ValueError:
+            raise ValueError("Enter numeric min and max tolerance values.")
+        if low > high:
+            raise ValueError("Tolerance min must not be greater than max.")
+        return low, high
+
+    # ---- table buttons -----------------------------------------------------
+    def viewDBBtn(self, c=None):
+        self.statusLabel.setText("Collecting data from database...")
+        self._current_view = "readings"
+        start, end = self._range_bounds()
+        nickname, serial = self._sensor_filters()
+
+        cursor = self.database.get_readings(start, end, nickname, serial)
+        data = self.database.get_all_data_lines(cursor)
+        self._show_table(self._display_readings(data), self._reading_headers())
+
+        self.statusLabel.setText(f"Ready — {len(data)} reading(s)")
+
+    def findEventsBtn(self, c=None):
+        self.statusLabel.setText("Analyzing readings...")
+        self._current_view = "events"
+        start, end = self._range_bounds()
+        nickname, serial = self._sensor_filters()
+
+        try:
+            temp_limits = None
+            if self.temperature_OOT_toggle.isChecked():
+                temp_limits = self._read_limits(
+                    self.temperature_OOT_min, self.temperature_OOT_max)
+            hum_limits = None
+            if self.humidity_OOT_toggle.isChecked():
+                hum_limits = self._read_limits(
+                    self.humidity_OOT_min, self.humidity_OOT_max)
+        except ValueError as err:
+            self.statusLabel.setText("Ready")
+            warning_box(self, "Invalid tolerance", str(err))
+            return
+
+        cursor = self.database.get_readings(start, end, nickname, serial)
+        rows = self.database.get_all_data_lines(cursor)
+        # temp_limits are typed in the active unit; detect_events converts them
+        # to stored °C for comparison and reports the event in that unit.
+        events = detect_events(rows, temp_limits=temp_limits,
+                               hum_limits=hum_limits, temp_unit=self.temp_unit)
+
+        self._show_table(events_to_rows(events), list(EVENT_COLUMNS))
+        self.statusLabel.setText(f"Ready — {len(events)} event(s) found")
+
+
 if __name__ == '__main__':
-    window = MainWindow()
+    app = QApplication(sys.argv)
+    try:
+        window = MainWindow()
+    except DewkDBError as err:
+        # The database can't be opened (e.g. an old, incompatible file). Show a
+        # clear, copyable message instead of dying with a traceback on startup.
+        critical_box(None, "Database error", str(err))
+        sys.exit(1)
     window.show()
-
-    sys.exit(dewk.exec())
-
-
-    datetime.strptime('01','%m')
+    sys.exit(app.exec())

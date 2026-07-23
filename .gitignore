@@ -12,3 +12,6 @@ config.ini
 # SQLite databases
 *.db
 *.sqlite
+*.db-wal
+*.db-shm
+*.db-journal

@@ -1,47 +1,63 @@
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 
+class DewkDBError(Exception):
+    """Raised when the database file can't be used (e.g. an incompatible schema)."""
+
+
 class DewkDB:
+    """SQLite storage for decoded DewK readings.
+
+    Layout is normalized so one year of readings from ~6 instruments at
+    10-15 minute intervals stays compact and queryable:
+
+        Instrument  one row per physical 1620 reader (keyed by its serial).
+        Sensor      one row per (instrument, channel, sensor serial). Carries
+                    the editable device-side nickname (sensor ID).
+        Records     one row per reading; the (sensor_id, reading_ts) pair is
+                    unique so re-importing overlapping dumps is idempotent. The
+                    configured logging interval is stored per reading so gap
+                    detection can tell a real gap from a legit interval change.
+    """
+
     SCHEMA_STATEMENTS = (
-        """CREATE TABLE Instrument (
+        """CREATE TABLE IF NOT EXISTS Instrument (
             instrument_id INTEGER PRIMARY KEY,
             model TEXT NOT NULL,
             serial TEXT NOT NULL UNIQUE,
-            version TEXT NOT NULL
+            version TEXT
         )""",
-        """CREATE TABLE Sensor (
+        """CREATE TABLE IF NOT EXISTS Sensor (
             sensor_id INTEGER PRIMARY KEY,
             instrument_id INTEGER NOT NULL,
+            channel TEXT NOT NULL,          -- '1' or '2' (which port on the reader)
             model TEXT NOT NULL,
-            serial TEXT NOT NULL UNIQUE,
-            sensor_code TEXT NOT NULL,
-            UNIQUE (instrument_id, sensor_code),
+            serial TEXT NOT NULL,
+            nickname TEXT,                  -- device-side sensor ID; editable later
+            UNIQUE (instrument_id, channel, serial),
             FOREIGN KEY (instrument_id) REFERENCES Instrument (instrument_id)
         )""",
-        """CREATE TABLE settings_snapshot (
-            settings_id INTEGER PRIMARY KEY,
-            record_settings TEXT,
-            alarm_settings TEXT
-        )""",
-        """CREATE TABLE Records (
+        """CREATE TABLE IF NOT EXISTS Records (
             reading_id INTEGER PRIMARY KEY,
             sensor_id INTEGER NOT NULL,
-            reading_ts TEXT NOT NULL,
+            reading_ts TEXT NOT NULL,       -- 'YYYY-MM-DD HH:MM:SS'
             temperature REAL,
             humidity REAL,
-            settings_id INTEGER,
-            FOREIGN KEY (sensor_id) REFERENCES Sensor(sensor_id),
-            FOREIGN KEY (settings_id) REFERENCES settings_snapshot(settings_id),
-            UNIQUE (sensor_id, reading_ts)
+            interval INTEGER,               -- configured seconds between readings
+            UNIQUE (sensor_id, reading_ts),
+            FOREIGN KEY (sensor_id) REFERENCES Sensor (sensor_id)
         )""",
-        "CREATE INDEX idx_sensor_instrument ON Sensor(instrument_id)",
-        "CREATE INDEX idx_reading_sensor_ts ON Records(sensor_id, reading_ts)",
+        "CREATE INDEX IF NOT EXISTS idx_sensor_instrument ON Sensor(instrument_id)",
+        "CREATE INDEX IF NOT EXISTS idx_reading_sensor_ts ON Records(sensor_id, reading_ts)",
+        "CREATE INDEX IF NOT EXISTS idx_reading_ts ON Records(reading_ts)",
     )
 
     def __init__(self, filename: str = "dewkDefaultDB.db"):
         self.filename = filename
+        self._instrument_ids = {}
+        self._sensor_ids = {}
         self.cur, self.con = self._open_connection()
 
     def _open_connection(self):
@@ -49,81 +65,178 @@ class DewkDB:
         print("using existing db" if db_exists else "database file exist NOT! made new one")
         con = sqlite3.connect(self.filename)
         con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys = ON")
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("PRAGMA synchronous = NORMAL")
         cur = con.cursor()
-        if not db_exists:
-            self._create_schema(cur, con)
+        # Always ensure the schema exists. sqlite3.connect() creates the file the
+        # moment it connects, so a run that died before committing its tables
+        # would leave a real-but-empty file; keying schema creation off "does the
+        # file exist" then skipped setup forever. IF NOT EXISTS makes this safe to
+        # run every time, whether the DB is brand new or already set up.
+        self._ensure_schema(cur, con)
         return cur, con
 
-    def _create_schema(self, cur, con):
+    def _ensure_schema(self, cur, con):
+        self._reject_legacy_schema(cur)
         for statement in self.SCHEMA_STATEMENTS:
             cur.execute(statement)
         con.commit()
 
-    @staticmethod
-    def _non_empty_items(data: dict):
-        return {k: v for k, v in data.items() if v != ""}
+    def _reject_legacy_schema(self, cur):
+        """Fail clearly if the file holds the old, incompatible flat schema.
 
-    @staticmethod
-    def _normalize_blocks(blocks):
-        normalized = []
-        for block in blocks:
-            if isinstance(block, dict):
-                normalized.append({k: v for k, v in block.items() if v != ""})
-            else:
-                print("Got bad data block")
-        return normalized
-    @staticmethod
-    def get_row_data(mydic):
-        return ",".join(f"'{v}'" for v in mydic.values() if v != "")
-    @staticmethod
-    def get_row_title(mydic):
-        return ",".join(f"'{k}'" for k, v in mydic.items() if v != "")
-    @staticmethod
-    def get_row_keys(data):
-        return data.fetchone().keys()
-    @staticmethod
-    def get_all_data(data):
-        return data.fetchall()
-    @staticmethod
-    def get_data_array(data):
-        return data.fetchall()
-    @staticmethod
-    def get_row_count(data):
-        return len(data.fetchall())
-    @staticmethod
-    def get_col_count(data):
-        row = data.fetchone()
-        return len(row.keys()) if row else 0 
-
-    def insert(self, data):
-        payload = self._non_empty_items(data)
-        columns = ", ".join(payload.keys())
-        placeholders = ", ".join(f":{k}" for k in payload.keys())
-        self.cur.execute(f"INSERT INTO Records ({columns}) VALUES ({placeholders})", payload)
-        self.con.commit()
-
-    def insert_multiple(self, interpreted_data_blocks):
-        blocks = self._normalize_blocks(interpreted_data_blocks)
-        if not blocks:
+        Pre-rework databases stored everything in a single flat 'records' table
+        (columns IMod, ISN, S1Temp, ...). SQLite identifiers are case-insensitive,
+        so 'CREATE TABLE IF NOT EXISTS Records' would silently match that table
+        and leave the wrong columns in place -- inserts would then fail deep in
+        store_blocks. Detect it up front and say what to do about it.
+        """
+        row = cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND lower(name)='records'"
+        ).fetchone()
+        if row is None:
             return
-        keys = list(blocks[0].keys())
-        columns = ", ".join(keys)
-        placeholders = ", ".join(f":{k}" for k in keys)
-        sql = f"INSERT INTO Records ({columns}) VALUES ({placeholders})"
-        self.cur.executemany(sql, [{k: b.get(k) for k in keys} for b in blocks])
-
-    def _commit(self):
-        self.con.commit()
+        columns = {c[1].lower() for c in cur.execute(f'PRAGMA table_info("{row[0]}")')}
+        if "sensor_id" not in columns:
+            raise DewkDBError(
+                f"'{self.filename}' uses an old, incompatible database format "
+                f"(a flat '{row[0]}' table from a previous version of Dewk). "
+                f"Move that file aside (or delete it) so a fresh database can be "
+                f"created, then retry."
+            )
 
     @staticmethod
     def todaysdate():
         return datetime.now().strftime("%Y-%m-%d")
 
-    def get_data_range_ymd(self, start, end=None):
-        end = end or self.todaysdate()
+    # ---- upserts (cached per connection) -----------------------------------
+    def _upsert_instrument(self, model, serial, version):
+        cached = self._instrument_ids.get(serial)
+        if cached is not None:
+            return cached
+        self.cur.execute(
+            "INSERT INTO Instrument (model, serial, version) VALUES (?, ?, ?) "
+            "ON CONFLICT(serial) DO UPDATE SET model=excluded.model, version=excluded.version",
+            (model, serial, version),
+        )
+        instrument_id = self.cur.execute(
+            "SELECT instrument_id FROM Instrument WHERE serial = ?", (serial,)
+        ).fetchone()["instrument_id"]
+        self._instrument_ids[serial] = instrument_id
+        return instrument_id
+
+    def _upsert_sensor(self, instrument_id, channel, model, serial, nickname):
+        key = (instrument_id, channel, serial)
+        cached = self._sensor_ids.get(key)
+        if cached is not None:
+            return cached
+        self.cur.execute(
+            "INSERT INTO Sensor (instrument_id, channel, model, serial, nickname) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(instrument_id, channel, serial) DO UPDATE SET "
+            "model=excluded.model, nickname=excluded.nickname",
+            (instrument_id, channel, model, serial, nickname),
+        )
+        sensor_id = self.cur.execute(
+            "SELECT sensor_id FROM Sensor WHERE instrument_id=? AND channel=? AND serial=?",
+            (instrument_id, channel, serial),
+        ).fetchone()["sensor_id"]
+        self._sensor_ids[key] = sensor_id
+        return sensor_id
+
+    # ---- bulk import -------------------------------------------------------
+    @staticmethod
+    def _expand_readings(sensor_id, start, interval, temperature, humidity):
+        """Expand a block's parallel temp/humidity lists into per-timestamp rows.
+
+        The i-th reading was taken at start + i*interval seconds.
+        """
+        temperature = temperature or []
+        humidity = humidity or []
+        n = max(len(temperature), len(humidity))
+        rows = []
+        for i in range(n):
+            reading_ts = (start + timedelta(seconds=interval * i)).strftime("%Y-%m-%d %H:%M:%S")
+            t = temperature[i] if i < len(temperature) else None
+            h = humidity[i] if i < len(humidity) else None
+            rows.append((sensor_id, reading_ts, t, h, interval))
+        return rows
+
+    def store_blocks(self, blocks):
+        """Store an iterable of interpreter blocks (see Interpreter.to_db_blocks).
+
+        Returns the number of reading rows offered to the DB (duplicates are
+        ignored on insert, so this is an upper bound on new rows).
+        """
+        rows = []
+        for block in blocks:
+            instrument_id = self._upsert_instrument(**block["instrument"])
+            for sensor in block["sensors"]:
+                temperature = sensor.get("temperature") or []
+                humidity = sensor.get("humidity") or []
+                if not temperature and not humidity:
+                    continue  # channel not recording -> don't create a phantom sensor
+                if not sensor["model"] and not sensor["serial"]:
+                    # No physical sensor was attached: the DewK still logs a
+                    # constant sentinel (e.g. 1.27 C / 12.7 %). Skip these so the
+                    # database only ever holds real measurements.
+                    continue
+                sensor_id = self._upsert_sensor(
+                    instrument_id, sensor["channel"], sensor["model"],
+                    sensor["serial"], sensor["nickname"],
+                )
+                rows.extend(self._expand_readings(
+                    sensor_id, block["start"], block["interval"], temperature, humidity
+                ))
+
+        if rows:
+            self.cur.executemany(
+                "INSERT OR IGNORE INTO Records "
+                "(sensor_id, reading_ts, temperature, humidity, interval) "
+                "VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+        self.con.commit()
+        return len(rows)
+
+    # ---- queries -----------------------------------------------------------
+    READING_COLUMNS = (
+        "reading_ts", "instrument", "channel", "nickname", "serial",
+        "temperature", "humidity", "interval",
+    )
+
+    def get_readings(self, start, end, nickname=None, serial=None):
+        """Return a cursor of joined readings in READING_COLUMNS order.
+
+        start / end : 'YYYY-MM-DD HH:MM:SS' bounds (inclusive).
+        nickname    : optional sensor-ID substring filter.
+        serial      : optional sensor serial substring filter.
+        """
+        sql = [
+            "SELECT r.reading_ts, i.serial AS instrument, s.channel, s.nickname, "
+            "       s.serial, r.temperature, r.humidity, r.interval "
+            "FROM Records r "
+            "JOIN Sensor s ON s.sensor_id = r.sensor_id "
+            "JOIN Instrument i ON i.instrument_id = s.instrument_id "
+            "WHERE r.reading_ts >= ? AND r.reading_ts <= ?"
+        ]
+        params = [start, end]
+        if nickname:
+            sql.append("AND s.nickname LIKE ?")
+            params.append(f"%{nickname}%")
+        if serial:
+            sql.append("AND s.serial LIKE ?")
+            params.append(f"%{serial}%")
+        sql.append("ORDER BY s.serial, s.channel, r.reading_ts")
+        return self.cur.execute(" ".join(sql), params)
+
+    def list_sensors(self):
+        """Return a cursor of known sensors (for populating filter choices)."""
         return self.cur.execute(
-            "SELECT * FROM Records WHERE date BETWEEN ? AND ? ORDER BY date",
-            (start, end),
+            "SELECT i.serial AS instrument, s.channel, s.nickname, s.serial, s.model "
+            "FROM Sensor s JOIN Instrument i ON i.instrument_id = s.instrument_id "
+            "ORDER BY i.serial, s.channel"
         )
 
     def get_all_data_lines(self, selected_data):
@@ -132,30 +245,5 @@ class DewkDB:
 
 if __name__ == '__main__':
     dbdata = DewkDB()
-    
-    sel_dat = dbdata.get_data_range_ymd('2023-05-01', '2023-05-30')
-    #sel_data = dbdata.getRowTitle(sel_dat)
+    sel_dat = dbdata.get_readings('2023-05-01 00:00:00', '2023-05-30 23:59:59')
     print(dbdata.get_all_data_lines(sel_dat))
-    # dbdata.insert(sample)
-    # dbdata.insert(sample2)
-
-    #print(dbdata.getDBFromToDates('2023-10-13','2023-12-13'))
-    # data = dbdata.getDBFromToDates('2023-10-13','2023-12-13')
-    # for d in data:
-        # print(d[:])
-        
-        
-   
-    # datalist = [[0]*len(one_row_data.keys())]
-    # for key in one_row_data.keys():
-            # print(key, "\b \b\t")
-    # print("\n")
-    
-     
-    # while one_row_data != None:
-        # for everykey in one_row_data.keys():
-            # print(everykey, " : ", one_row_data[everykey])
-        # print("\n")
-        # one_row_data = selected_data.fetchone()
-        
-    
