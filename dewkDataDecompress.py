@@ -196,9 +196,6 @@ class DecompressToDB:
         body_through_marker = data[:-2]  # everything up to and including 0x8E
         total = (sum(body_through_marker) + checksum_value) & 0xFFFF
 
-        print(f"Checksum value:  {checksum_value:04X}")
-        print(f"Sum + checksum:  {total:04X} (expected 0000)")
-
         return total == 0
 
     def delete_dumpfile(self):  # TODO: investigate implementation

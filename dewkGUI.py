@@ -629,16 +629,23 @@ class MainWindow(QMainWindow):
         self.progress_bar = QProgressBar()
         self.progress_bar.setGeometry(0, 0, 10, 15)
         self.statusLabel = QLabel("Ready")
+        # Red warning shown only while the serial link is live (Retrieve): a
+        # premature unplug severs the transfer and can wedge the port. Hidden
+        # otherwise so it doesn't cry wolf during DB-only View/Find jobs.
+        self.serial_warning_label = QLabel(
+            "⚠ Data transferring — do not touch or unplug the serial cable.")
+        self.serial_warning_label.setStyleSheet("color: red; font-weight: bold;")
+        self.serial_warning_label.setHidden(True)
         self.status = QStatusBar()
         self.status.addWidget(self.statusLabel)
+        self.status.addWidget(self.serial_warning_label)
         self.setStatusBar(self.status)
         self.progress_bar.setHidden(True)
         self.status.addPermanentWidget(self.progress_bar)
 
     # ---- menu handlers -----------------------------------------------------
     def onBtnActionFileClick(self, c):
-        print("click: ", c)
-        # TODO: DB backup to a chosen path.
+        pass  # TODO: DB backup to a chosen path.
 
     def onBtnActionPreferencesClick(self, c):
         # Edit config.ini (COM port, baud, parity, timeout, flow control) and
@@ -657,7 +664,7 @@ class MainWindow(QMainWindow):
                 self._rerender_current_view()
 
     def onBtnActionRestore(self, c):
-        print("Restore Backup")
+        pass  # TODO: restore DB from a chosen backup.
 
     def resetSerialPort(self, c=None):
         # Recover the saved port when it's wedged (e.g. after a failed run left
@@ -668,7 +675,7 @@ class MainWindow(QMainWindow):
         info_box(self, "About", "The Dewk's Data Base Manager")
 
     def help(self):
-        print("help")
+        pass  # TODO: show help.
 
     def progressbar_fill(self, fill):
         """Change status bar fill amount."""
@@ -685,12 +692,14 @@ class MainWindow(QMainWindow):
     # the worker thread and reports back through JobSignals, which Qt delivers
     # as queued slot calls on the main (GUI) thread.
     def _start_job(self, fn, on_result, *, busy_text="Working…",
-                   comm_error_port=None):
+                   comm_error_port=None, warn_serial=False):
         """Run fn(signals) on a worker thread; on_result(value) on the GUI thread.
 
         busy_text        -- initial status shown while the bar sweeps.
         comm_error_port  -- if a DewkCommError looks like a wedged port, offer to
                             reset this port (mirrors the old inline retrieve UX).
+        warn_serial      -- show the red "don't touch the cable" warning for the
+                            duration (only for jobs that use the serial link).
         """
         if self._job_running:
             info_box(self, "Please wait",
@@ -700,6 +709,7 @@ class MainWindow(QMainWindow):
 
         self._job_running = True
         self._set_controls_enabled(False)
+        self.serial_warning_label.setHidden(not warn_serial)
         self._begin_progress(busy_text)
 
         thread = QThread(self)
@@ -767,6 +777,7 @@ class MainWindow(QMainWindow):
         self._job = None
         self._job_thread = None
         self._set_controls_enabled(True)
+        self.serial_warning_label.setHidden(True)
         self.progress_bar.setHidden(True)
         self.progress_bar.setRange(0, 100)
 
@@ -780,7 +791,6 @@ class MainWindow(QMainWindow):
 
     def _on_job_error(self, tb):
         """Unexpected failure: show the traceback (copyable) and reset status."""
-        print(tb)
         critical_box(self, "Unexpected error",
                      "An unexpected error occurred.\n\n" + tb)
         self.statusLabel.setText("Ready")
@@ -792,13 +802,13 @@ class MainWindow(QMainWindow):
         dateStart = self.date_widget_start.date().toString("yyyy,M,d,0,0,0")
         dateStop = self.date_widget_stop.date().toString("yyyy,M,d,0,0,0")
         datarange = f"{dateStart},{dateStop}"
-        print(f"Requested Dewk date range: {datarange}")
 
         self._start_job(
             lambda signals: self._retrieve_job(signals, datarange),
             self._retrieve_succeeded,
             busy_text="Connecting to the DewK…",
             comm_error_port=self._read_port(),
+            warn_serial=True,
         )
 
     def _retrieve_job(self, signals, datarange):

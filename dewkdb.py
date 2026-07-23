@@ -1,6 +1,5 @@
 import sqlite3
 from datetime import datetime, timedelta
-from pathlib import Path
 
 
 class DewkDBError(Exception):
@@ -61,8 +60,6 @@ class DewkDB:
         self.cur, self.con = self._open_connection()
 
     def _open_connection(self):
-        db_exists = Path(self.filename).is_file()
-        print("using existing db" if db_exists else "database file exist NOT! made new one")
         con = sqlite3.connect(self.filename)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys = ON")
