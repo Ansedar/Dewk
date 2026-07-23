@@ -1326,9 +1326,9 @@ class MainWindow(QMainWindow):
     def _load_profiles_safe(self):
         try:
             return load_profiles()
-        except ValueError as e:
-            # Non-fatal: start with none rather than blocking the whole app.
-            print(f"Could not load filter profiles: {e}")
+        except ValueError:
+            # Non-fatal, and this runs before the status bar exists: start with
+            # no profiles rather than blocking the whole app.
             return []
 
     def _startup_purge(self):
@@ -1339,7 +1339,7 @@ class MainWindow(QMainWindow):
         try:
             removed = self.database.purge_older_than(days)
         except DewkDBError as e:
-            print(f"Startup purge skipped: {e}")
+            self.statusLabel.setText(f"Ready — startup purge skipped: {e}")
             return
         if removed:
             self.statusLabel.setText(
