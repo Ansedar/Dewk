@@ -14,6 +14,14 @@ class TableModel(QAbstractTableModel):
         self._data = data or []
         self._headers = headers or []
 
+    def rows(self):
+        """The underlying row data (used by the Excel export)."""
+        return self._data
+
+    def headers(self):
+        """The column headers (used by the Excel export)."""
+        return self._headers
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if role != Qt.ItemDataRole.DisplayRole:
             return None
