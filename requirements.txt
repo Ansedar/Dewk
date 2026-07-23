@@ -1,5 +1,7 @@
 PyQt6
 pyserial
+openpyxl
+XlsxWriter
 
 # Only needed for USBSerialResetter.py (USB serial adapter reset utility, Windows)
 pyusb

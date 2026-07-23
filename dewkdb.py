@@ -228,13 +228,77 @@ class DewkDB:
         sql.append("ORDER BY s.serial, s.channel, r.reading_ts")
         return self.cur.execute(" ".join(sql), params)
 
+    # Column order returned by list_sensors(), for the roster view header.
+    SENSOR_COLUMNS = (
+        "Instrument", "Ch", "Sensor ID", "Serial", "Model",
+        "Readings", "First seen", "Last seen",
+    )
+
     def list_sensors(self):
-        """Return a cursor of known sensors (for populating filter choices)."""
+        """Return a cursor of every known sensor with its reading stats.
+
+        One row per (instrument, channel, sensor serial), in SENSOR_COLUMNS
+        order, including the number of stored readings and the first/last
+        timestamps. A LEFT JOIN keeps sensors that exist but have no readings.
+        """
         return self.cur.execute(
-            "SELECT i.serial AS instrument, s.channel, s.nickname, s.serial, s.model "
-            "FROM Sensor s JOIN Instrument i ON i.instrument_id = s.instrument_id "
+            "SELECT i.serial AS instrument, s.channel, s.nickname, s.serial, "
+            "       s.model, COUNT(r.reading_id) AS n_readings, "
+            "       MIN(r.reading_ts) AS first_seen, MAX(r.reading_ts) AS last_seen "
+            "FROM Sensor s "
+            "JOIN Instrument i ON i.instrument_id = s.instrument_id "
+            "LEFT JOIN Records r ON r.sensor_id = s.sensor_id "
+            "GROUP BY s.sensor_id "
             "ORDER BY i.serial, s.channel"
         )
+
+    # ---- maintenance -------------------------------------------------------
+    def purge_older_than(self, days):
+        """Delete readings older than `days` days; return the count removed.
+
+        Sensor rows left with no remaining readings are cleaned up too, so the
+        roster does not accumulate phantom entries. `days` <= 0 is a no-op (the
+        'never purge' setting). This is permanent — callers should confirm and
+        recommend a backup first.
+        """
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            raise DewkDBError(f"Invalid retention value: {days!r}")
+        if days <= 0:
+            return 0
+        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        cur = self.cur.execute(
+            "DELETE FROM Records WHERE reading_ts < ?", (cutoff,)
+        )
+        removed = cur.rowcount
+        # Drop sensors that no longer have any readings.
+        self.cur.execute(
+            "DELETE FROM Sensor WHERE sensor_id NOT IN "
+            "(SELECT DISTINCT sensor_id FROM Records)"
+        )
+        self.con.commit()
+        # Cached ids may now point at deleted rows; clear so upserts re-resolve.
+        self._sensor_ids.clear()
+        return removed
+
+    def backup(self, dest_path):
+        """Copy the live database to `dest_path` using SQLite's backup API.
+
+        Safe to call while the connection is open and in WAL mode — SQLite
+        produces a consistent snapshot including uncommitted-to-disk WAL data,
+        unlike a raw file copy. Returns the destination path.
+        """
+        dest = Path(dest_path)
+        if dest.resolve() == Path(self.filename).resolve():
+            raise DewkDBError("Backup destination must differ from the live database.")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        backup_con = sqlite3.connect(str(dest))
+        try:
+            self.con.backup(backup_con)
+        finally:
+            backup_con.close()
+        return str(dest)
 
     def get_all_data_lines(self, selected_data):
         return [list(row) for row in selected_data.fetchall()]
@@ -244,7 +308,8 @@ class DewkDB:
 
         A sqlite3 connection is bound to the thread that created it, so a
         background worker opens its own DewkDB and calls this when finished
-        (see the job-runner in dewkGUI). Safe to call more than once.
+        (see the job-runner in dewkGUI). Also used before switching databases.
+        Safe to call more than once.
         """
         try:
             self.con.close()
