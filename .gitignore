@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Machine-specific serial/config settings (each system differs)
+config.ini
+
+# Raw instrument dump files
+*.loo
+
+# SQLite databases
+*.db
+*.sqlite
