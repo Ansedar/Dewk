@@ -1,0 +1,6 @@
+PyQt6
+pyserial
+
+# Only needed for USBSerialResetter.py (USB serial adapter reset utility, Windows)
+pyusb
+wmi
