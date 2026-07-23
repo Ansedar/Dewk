@@ -1,0 +1,178 @@
+"""Event analysis over decoded DewK readings.
+
+Pure functions (no Qt, no DB) so they are easy to test. The input is the list
+of reading rows produced by DewkDB.get_readings() / get_all_data_lines(), whose
+column order is DewkDB.READING_COLUMNS:
+
+    (reading_ts, instrument, channel, nickname, serial, temperature, humidity,
+     interval)
+
+detect_events() turns those readings into a list of report-ready events that
+tell a technician *when* conditions were unsuitable for work:
+
+    - "Temp OOT" / "Humidity OOT": a contiguous run of readings outside the
+      technician-entered tolerance band.
+    - "Gap": a jump between consecutive timestamps larger than the sensor's own
+      cadence -- i.e. missing readings, which also covers periods when the
+      sensor was unplugged (those no-sensor blocks are dropped at import time).
+"""
+from datetime import datetime
+
+# Indices into a reading row (see module docstring / DewkDB.READING_COLUMNS).
+TS, INSTRUMENT, CHANNEL, NICKNAME, SERIAL, TEMPERATURE, HUMIDITY, INTERVAL = range(8)
+
+# Column order of the rows produced by events_to_rows(), for the GUI table.
+EVENT_COLUMNS = (
+    "Sensor ID", "Serial", "Ch", "Event", "Start", "End", "Duration", "Detail",
+)
+
+_TS_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def _parse_ts(value):
+    if isinstance(value, datetime):
+        return value
+    return datetime.strptime(value, _TS_FORMAT)
+
+
+def _format_duration(seconds):
+    seconds = int(round(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _group_by_sensor(rows):
+    """Group rows by (serial, channel), each group sorted by timestamp."""
+    groups = {}
+    for row in rows:
+        groups.setdefault((row[SERIAL], row[CHANNEL]), []).append(row)
+    for group in groups.values():
+        group.sort(key=lambda r: _parse_ts(r[TS]))
+    return groups
+
+
+def _threshold_runs(group, value_index, low, high, event_type, unit):
+    """Find contiguous runs of readings whose value is outside [low, high]."""
+    events = []
+    run = None  # (start_row, end_row, worst_value)
+    for row in group:
+        value = row[value_index]
+        oot = value is not None and (value < low or value > high)
+        if oot:
+            if run is None:
+                run = [row, row, value]
+            else:
+                run[1] = row
+                # Track the reading that strayed furthest from the band.
+                center = (low + high) / 2
+                if abs(value - center) > abs(run[2] - center):
+                    run[2] = value
+        elif run is not None:
+            events.append(_make_threshold_event(run, event_type, low, high, unit))
+            run = None
+    if run is not None:
+        events.append(_make_threshold_event(run, event_type, low, high, unit))
+    return events
+
+
+def _make_threshold_event(run, event_type, low, high, unit):
+    start_row, end_row, worst = run
+    start, end = _parse_ts(start_row[TS]), _parse_ts(end_row[TS])
+    return {
+        "nickname": start_row[NICKNAME],
+        "serial": start_row[SERIAL],
+        "channel": start_row[CHANNEL],
+        "instrument": start_row[INSTRUMENT],
+        "type": event_type,
+        "start": start,
+        "end": end,
+        "duration_s": (end - start).total_seconds(),
+        "detail": f"worst {worst:.2f}{unit} (limit {low:g}–{high:g}{unit})",
+    }
+
+
+def _gap_events(group, gap_factor):
+    """Flag jumps between consecutive timestamps larger than the *configured*
+    cadence at that time.
+
+    The expected spacing is the interval stored with the readings, so a
+    legitimate interval change (e.g. 5 min -> 15 min) is NOT reported as a gap.
+    At a transition between two intervals the coarser of the two governs, so the
+    boundary reading isn't mistaken for a missing one.
+    """
+    if len(group) < 2:
+        return []
+    times = [_parse_ts(r[TS]) for r in group]
+
+    events = []
+    for i in range(1, len(group)):
+        before, after = group[i - 1], group[i]
+        delta = (times[i] - times[i - 1]).total_seconds()
+        # Expected cadence across this pair; fall back if an interval is missing.
+        intervals = [v for v in (before[INTERVAL], after[INTERVAL]) if v]
+        expected = max(intervals) if intervals else delta
+        if expected <= 0 or delta <= expected * gap_factor:
+            continue
+        missing = max(int(round(delta / expected)) - 1, 1)
+        events.append({
+            "nickname": before[NICKNAME],
+            "serial": before[SERIAL],
+            "channel": before[CHANNEL],
+            "instrument": before[INSTRUMENT],
+            "type": "Gap",
+            "start": times[i - 1],
+            "end": times[i],
+            "duration_s": delta,
+            "detail": f"~{missing} reading(s) missing (expected every {_format_duration(expected)})",
+        })
+    return events
+
+
+def detect_events(rows, temp_limits=None, hum_limits=None, gap_factor=1.5,
+                  detect_gaps=True):
+    """Return report-ready events for the given readings.
+
+    rows        : reading rows in DewkDB.READING_COLUMNS order.
+    temp_limits : (low, high) to flag temperature OOT, or None to skip.
+    hum_limits  : (low, high) to flag humidity OOT, or None to skip.
+    gap_factor  : a gap is flagged when a timestamp jump exceeds
+                  gap_factor x the sensor's median cadence.
+    detect_gaps : set False to skip gap detection.
+
+    Events are returned sorted by start time, then sensor serial.
+    """
+    events = []
+    for group in _group_by_sensor(rows).values():
+        if temp_limits is not None:
+            events += _threshold_runs(group, TEMPERATURE, temp_limits[0],
+                                      temp_limits[1], "Temp OOT", "°C")
+        if hum_limits is not None:
+            events += _threshold_runs(group, HUMIDITY, hum_limits[0],
+                                      hum_limits[1], "Humidity OOT", "%")
+        if detect_gaps:
+            events += _gap_events(group, gap_factor)
+
+    events.sort(key=lambda e: (e["start"], e["serial"]))
+    return events
+
+
+def events_to_rows(events):
+    """Flatten event dicts into rows matching EVENT_COLUMNS for the table view."""
+    rows = []
+    for e in events:
+        rows.append([
+            e["nickname"],
+            e["serial"],
+            e["channel"],
+            e["type"],
+            e["start"].strftime(_TS_FORMAT),
+            e["end"].strftime(_TS_FORMAT),
+            _format_duration(e["duration_s"]),
+            e["detail"],
+        ])
+    return rows
