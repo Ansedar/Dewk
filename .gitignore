@@ -6,6 +6,9 @@ __pycache__/
 # Machine-specific serial/config settings (each system differs)
 config.ini
 
+# Machine-local OOT filter profiles (acceptable ranges differ per lab)
+filter_profiles.json
+
 # Raw instrument dump files
 *.loo
 
