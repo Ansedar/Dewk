@@ -1,4 +1,4 @@
-"""Serial communication with the Fluke/Hart Scientific DewK 1620A.
+"""Serial communication with the Fluke/Hart Scientific DewK 1620.
 
 The Query class talks SCPI-ish commands over RS-232 to pull logged data as a
 binary .loo dump. It is designed so the GUI can surface problems instead of the
@@ -191,6 +191,84 @@ class Query:
 
     def readBlock(self, blockSize=256):
         return self.listen(blockSize, return_bytes=True)
+
+    # ---- device settings (read / write) ------------------------------------
+    #
+    # SCPI command strings for the 1620 are collected here so they are easy to
+    # correct in one place against the instrument's programmer's manual. Only
+    # *IDN? is a guaranteed-standard SCPI command; the others follow the DewK
+    # 1620 documentation and SHOULD be verified against the unit before relying
+    # on writes in production. Every method raises DewkCommError on failure so
+    # the GUI can report it and offer a port reset.
+    CMD = {
+        "identify":   "*IDN?",
+        "date_query": "SYST:DATE?",
+        "time_query": "SYST:TIME?",
+        "date_set":   "SYST:DATE {y},{mo},{d}",
+        "time_set":   "SYST:TIME {h},{mi},{s}",
+        "interval_query": "SYST:LOG:INT?",
+        "interval_set":   "SYST:LOG:INT {seconds}",
+        "sensor_id_query": "SENS{channel}:ID?",
+        "sensor_id_set":   'SENS{channel}:ID "{text}"',
+    }
+
+    def query(self, command):
+        """Send a command and return the device's single-line reply (stripped)."""
+        self.say(f"{command}\r\n")
+        return self.listen_until(expecting=b'\n').strip()
+
+    def read_device_settings(self):
+        """Read the settings we can edit into a dict.
+
+        Best-effort: any field the device does not answer is returned as None
+        rather than failing the whole read, so the dialog can still show what it
+        got. Requires an open, responding connection (call connect() first, or
+        use as a context manager).
+
+        Returns: {identity, interval, sensor1_id, sensor2_id}.
+        """
+        settings = {}
+        settings["identity"] = self.query(self.CMD["identify"]) or None
+
+        interval = self.query(self.CMD["interval_query"])
+        try:
+            settings["interval"] = int(interval)
+        except (TypeError, ValueError):
+            settings["interval"] = None
+
+        for ch in (1, 2):
+            reply = self.query(self.CMD["sensor_id_query"].format(channel=ch))
+            settings[f"sensor{ch}_id"] = reply.strip('"') if reply else None
+        return settings
+
+    def set_sensor_id(self, channel, text):
+        """Set the editable sensor ID/label for channel 1 or 2."""
+        if channel not in (1, 2):
+            raise DewkCommError(f"Invalid channel {channel!r}; expected 1 or 2.")
+        self.say(self.CMD["sensor_id_set"].format(channel=channel, text=text) + "\r\n")
+
+    def set_interval(self, seconds):
+        """Set the logging interval, in seconds (must be a known DewK interval)."""
+        from dewkConstants import TIME_INTERVAL_LIST
+        try:
+            seconds = int(seconds)
+        except (TypeError, ValueError):
+            raise DewkCommError(f"Interval must be a whole number of seconds: {seconds!r}")
+        if seconds not in TIME_INTERVAL_LIST:
+            raise DewkCommError(
+                f"{seconds}s is not a supported logging interval. "
+                f"Choose one of: {', '.join(str(v) for v in TIME_INTERVAL_LIST)}."
+            )
+        self.say(self.CMD["interval_set"].format(seconds=seconds) + "\r\n")
+
+    def sync_clock(self, when=None):
+        """Set the device date and time from `when` (defaults to the PC clock)."""
+        from datetime import datetime as _dt
+        when = when or _dt.now()
+        self.say(self.CMD["date_set"].format(
+            y=when.year, mo=when.month, d=when.day) + "\r\n")
+        self.say(self.CMD["time_set"].format(
+            h=when.hour, mi=when.minute, s=when.second) + "\r\n")
 
     # ---- dump orchestration ------------------------------------------------
     def dumpDewk(self, datarange):

@@ -7,6 +7,10 @@ from dewkQuery import Query, DewkCommError
 from dewkInterpreter import Interpreter
 from dewkAnalysis import detect_events, events_to_rows, EVENT_COLUMNS, c_to_f
 from dewkSerialReset import reset_port, SerialResetError
+from dewkConstants import TIME_INTERVAL_LIST
+import dewkMeta
+import dewkExport
+from dewkFilters import FilterProfile, load_profiles, save_profiles
 import configparser
 import sys
 import traceback
@@ -197,6 +201,15 @@ class PreferencesDialog(QDialog):
         )
         form.addRow("Default temp unit", self.unit_edit)
 
+        # Data retention: readings older than this many days are purged (0 =
+        # keep forever). Applied on startup and via Settings -> Purge old data.
+        self.retention_edit = QLineEdit(self._cfg.get("purgeDays", "0"))
+        self.retention_edit.setToolTip(
+            "Automatically delete readings older than this many days on startup. "
+            "0 keeps everything. Purging is permanent — back up first."
+        )
+        form.addRow("Data retention (days)", self.retention_edit)
+
         # --- Serial connection ----------------------------------------------
         form.addRow(QLabel("<b>Serial connection</b>"))
 
@@ -279,6 +292,7 @@ class PreferencesDialog(QDialog):
         """Gather the on-screen settings as config-style string values."""
         return {
             "tempUnit": self.UNIT_OPTIONS[self.unit_edit.currentIndex()][1],
+            "purgeDays": self.retention_edit.text().strip() or "0",
             "port": self.port_edit.currentText().strip(),
             "baud": self.baud_edit.currentText().strip(),
             "parity": self.parity_edit.currentText().strip(),
@@ -336,6 +350,14 @@ class PreferencesDialog(QDialog):
 
     def _save(self):
         values = self._collect_values()
+        # Guard the retention value so a typo can't wedge startup purging.
+        try:
+            if int(values["purgeDays"]) < 0:
+                raise ValueError
+        except ValueError:
+            warning_box(self, "Invalid retention",
+                        "Data retention must be a whole number of days (0 = keep forever).")
+            return
         try:
             self._write_config(values)
         except OSError as e:
@@ -384,20 +406,487 @@ class PreferencesDialog(QDialog):
             f.writelines(out)
 
 
+class AboutDialog(QDialog):
+    """Program identity, credits, usage policy and legal disclaimer.
+
+    All text comes from dewkMeta so version/author live in one place. The body
+    is a read-only, selectable text area and there is a Copy button, matching
+    the copy-friendly pattern used by message_box elsewhere.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("About")
+        self.setMinimumWidth(460)
+        layout = QVBoxLayout(self)
+
+        title = QLabel(f"<h2>{dewkMeta.APP_NAME}</h2>")
+        layout.addWidget(title)
+        subtitle = QLabel(
+            f"Version {dewkMeta.__version__}<br>{dewkMeta.copyright_line()}"
+        )
+        layout.addWidget(subtitle)
+
+        author_bits = [f"<b>Author:</b> {dewkMeta.AUTHOR}"]
+        if dewkMeta.ORG:
+            author_bits.append(f"<b>Organization:</b> {dewkMeta.ORG}")
+        if dewkMeta.CONTACT:
+            author_bits.append(f"<b>Contact:</b> {dewkMeta.CONTACT}")
+        author = QLabel("<br>".join(author_bits))
+        author.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        author.setOpenExternalLinks(True)
+        layout.addWidget(author)
+
+        self._body_text = (
+            f"{dewkMeta.APP_NAME} {dewkMeta.__version__}\n"
+            f"{dewkMeta.copyright_line()}\n\n"
+            f"USAGE POLICY\n{dewkMeta.USAGE_POLICY}\n\n"
+            f"BUILT WITH\n{dewkMeta.credits_text()}\n\n"
+            f"DISCLAIMER\n{dewkMeta.DISCLAIMER}"
+        )
+        body = QTextEdit()
+        body.setReadOnly(True)
+        body.setPlainText(self._body_text)
+        body.setMinimumHeight(280)
+        layout.addWidget(body)
+
+        buttons = QDialogButtonBox()
+        copy_btn = buttons.addButton("Copy", QDialogButtonBox.ButtonRole.ActionRole)
+        copy_btn.clicked.connect(
+            lambda: QApplication.clipboard().setText(self._body_text)
+        )
+        close_btn = buttons.addButton(QDialogButtonBox.StandardButton.Close)
+        close_btn.clicked.connect(self.accept)
+        layout.addWidget(buttons)
+
+
+class SensorListDialog(QDialog):
+    """Read-only roster of every sensor known to the database.
+
+    Reuses TableModel + DewkDB.list_sensors() so the same rendering/formatting
+    as the main table applies. Purely informational; there is nothing to edit.
+    """
+
+    def __init__(self, database, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Known sensors")
+        self.setMinimumSize(640, 320)
+        layout = QVBoxLayout(self)
+
+        rows = database.get_all_data_lines(database.list_sensors())
+        layout.addWidget(QLabel(f"{len(rows)} sensor(s) on record:"))
+
+        view = QTableView()
+        view.setModel(TableModel(rows, list(database.SENSOR_COLUMNS)))
+        view.horizontalHeader().setStretchLastSection(True)
+        view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(view)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        buttons.button(QDialogButtonBox.StandardButton.Close).clicked.connect(self.accept)
+        layout.addWidget(buttons)
+
+
+class DeviceSettingsDialog(QDialog):
+    """Read and change editable settings on the DewK 1620.
+
+    "Read from device" opens the port and pulls the current settings; the tech
+    edits them and "Write to device" pushes only what changed, after confirming.
+    Every device operation goes through Query and is wrapped so a comms failure
+    is reported (and a wedged port can be reset) instead of crashing.
+
+    NOTE: the underlying SCPI write commands (Query.CMD) should be validated
+    against the instrument manual before relying on them in production.
+    """
+
+    def __init__(self, parent=None, port=""):
+        super().__init__(parent)
+        self._port = port
+        self._loaded = None  # settings dict last read from the device
+        self.setWindowTitle("Device settings")
+        self.setMinimumWidth(380)
+
+        layout = QVBoxLayout(self)
+        hint = QLabel(
+            "Read the current settings from the DewK, adjust them, then write "
+            "back. Writing changes the instrument — it is confirmed first."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        self.identity_label = QLabel("—")
+        self.identity_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.addRow("Device", self.identity_label)
+
+        self.sensor1_edit = QLineEdit()
+        self.sensor2_edit = QLineEdit()
+        form.addRow("Sensor 1 ID", self.sensor1_edit)
+        form.addRow("Sensor 2 ID", self.sensor2_edit)
+
+        self.interval_edit = QComboBox()
+        self.interval_edit.addItem("(unchanged)", None)
+        for secs in TIME_INTERVAL_LIST:
+            self.interval_edit.addItem(self._interval_label(secs), secs)
+        form.addRow("Logging interval", self.interval_edit)
+
+        self.sync_clock_check = QCheckBox("Set device clock to this PC on write")
+        form.addRow("", self.sync_clock_check)
+        layout.addLayout(form)
+
+        # Editing is disabled until a successful read, so a tech can't write
+        # blank IDs over the device before seeing what is on it.
+        self._set_editable(False)
+
+        row = QHBoxLayout()
+        read_btn = QPushButton("&Read from device")
+        read_btn.clicked.connect(self._read)
+        row.addWidget(read_btn)
+        self.write_btn = QPushButton("&Write to device")
+        self.write_btn.clicked.connect(self._write)
+        self.write_btn.setEnabled(False)
+        row.addWidget(self.write_btn)
+        row.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.reject)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+
+    @staticmethod
+    def _interval_label(seconds):
+        if seconds >= 3600:
+            return f"{seconds // 3600} h"
+        if seconds >= 60:
+            return f"{seconds // 60} min"
+        return f"{seconds} s"
+
+    def _set_editable(self, on):
+        self.sensor1_edit.setEnabled(on)
+        self.sensor2_edit.setEnabled(on)
+        self.interval_edit.setEnabled(on)
+        self.sync_clock_check.setEnabled(on)
+
+    def _read(self):
+        q = None
+        try:
+            q = Query()
+            q.connect()
+            settings = q.read_device_settings()
+        except DewkCommError as err:
+            if is_port_open_error(str(err)):
+                offer_port_reset(self, self._port, str(err))
+            else:
+                warning_box(self, "Read failed", str(err))
+            return
+        except Exception as e:
+            critical_box(self, "Read error", f"Unexpected error:\n{e}")
+            return
+        finally:
+            if q is not None:
+                q.close()
+
+        self._loaded = settings
+        self.identity_label.setText(settings.get("identity") or "(no response)")
+        self.sensor1_edit.setText(settings.get("sensor1_id") or "")
+        self.sensor2_edit.setText(settings.get("sensor2_id") or "")
+        interval = settings.get("interval")
+        idx = self.interval_edit.findData(interval)
+        self.interval_edit.setCurrentIndex(idx if idx >= 0 else 0)
+        self._set_editable(True)
+        self.write_btn.setEnabled(True)
+
+    def _pending_changes(self):
+        """List (description, action-callable-factory) for each changed field."""
+        changes = []
+        loaded = self._loaded or {}
+        s1 = self.sensor1_edit.text().strip()
+        if s1 != (loaded.get("sensor1_id") or ""):
+            changes.append((f"Sensor 1 ID -> '{s1}'", ("sensor_id", 1, s1)))
+        s2 = self.sensor2_edit.text().strip()
+        if s2 != (loaded.get("sensor2_id") or ""):
+            changes.append((f"Sensor 2 ID -> '{s2}'", ("sensor_id", 2, s2)))
+        interval = self.interval_edit.currentData()
+        if interval is not None and interval != loaded.get("interval"):
+            changes.append((f"Interval -> {self._interval_label(interval)}",
+                            ("interval", interval)))
+        if self.sync_clock_check.isChecked():
+            changes.append(("Set device clock to this PC", ("clock",)))
+        return changes
+
+    def _write(self):
+        changes = self._pending_changes()
+        if not changes:
+            info_box(self, "Nothing to write", "No settings were changed.")
+            return
+        summary = "\n".join(f"• {desc}" for desc, _ in changes)
+        answer = message_box(
+            self, QMessageBox.Icon.Question, "Write settings",
+            f"Write these changes to the DewK?\n\n{summary}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        q = None
+        try:
+            q = Query()
+            q.connect()
+            for _desc, action in changes:
+                if action[0] == "sensor_id":
+                    q.set_sensor_id(action[1], action[2])
+                elif action[0] == "interval":
+                    q.set_interval(action[1])
+                elif action[0] == "clock":
+                    q.sync_clock()
+        except DewkCommError as err:
+            if is_port_open_error(str(err)):
+                offer_port_reset(self, self._port, str(err))
+            else:
+                warning_box(self, "Write failed", str(err))
+            return
+        except Exception as e:
+            critical_box(self, "Write error", f"Unexpected error:\n{e}")
+            return
+        finally:
+            if q is not None:
+                q.close()
+
+        info_box(self, "Settings written",
+                 "The changes were sent to the DewK. Use “Read from device” to "
+                 "confirm they took effect.")
+        self._read()
+
+
+class FilterProfileDialog(QDialog):
+    """Create, edit and delete named OOT filter profiles.
+
+    Profiles are the tolerance bands techs apply from the Filters menu / button
+    bar. This dialog is the single place to manage them; it persists via
+    dewkFilters.save_profiles when accepted.
+    """
+
+    def __init__(self, profiles, default_unit="F", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Manage filter profiles")
+        self.setMinimumSize(520, 340)
+        self._default_unit = default_unit
+        # Work on a copy so Cancel discards edits.
+        self._profiles = [FilterProfile(**vars(p)) for p in profiles]
+
+        layout = QHBoxLayout(self)
+
+        # Left: the profile list.
+        left = QVBoxLayout()
+        left.addWidget(QLabel("Profiles"))
+        self.list_widget = QListWidget()
+        self.list_widget.currentRowChanged.connect(self._on_select)
+        left.addWidget(self.list_widget)
+        list_btns = QHBoxLayout()
+        add_btn = QPushButton("Add")
+        add_btn.clicked.connect(self._add)
+        del_btn = QPushButton("Delete")
+        del_btn.clicked.connect(self._delete)
+        list_btns.addWidget(add_btn)
+        list_btns.addWidget(del_btn)
+        left.addLayout(list_btns)
+        layout.addLayout(left, 1)
+
+        # Right: the editor for the selected profile.
+        right = QVBoxLayout()
+        form = QFormLayout()
+        self.name_edit = QLineEdit()
+        form.addRow("Name", self.name_edit)
+
+        self.unit_edit = QComboBox()
+        self.unit_edit.addItems(["F", "C"])
+        form.addRow("Limit unit", self.unit_edit)
+
+        self.temp_enabled = QCheckBox("Temperature band")
+        form.addRow(self.temp_enabled)
+        self.temp_min = QLineEdit()
+        self.temp_min.setPlaceholderText("min")
+        self.temp_max = QLineEdit()
+        self.temp_max.setPlaceholderText("max")
+        temp_row = QHBoxLayout()
+        temp_row.addWidget(self.temp_min)
+        temp_row.addWidget(self.temp_max)
+        form.addRow("Temp min/max", self._wrap(temp_row))
+
+        self.hum_enabled = QCheckBox("Humidity band")
+        form.addRow(self.hum_enabled)
+        self.hum_min = QLineEdit()
+        self.hum_min.setPlaceholderText("min")
+        self.hum_max = QLineEdit()
+        self.hum_max.setPlaceholderText("max")
+        hum_row = QHBoxLayout()
+        hum_row.addWidget(self.hum_min)
+        hum_row.addWidget(self.hum_max)
+        form.addRow("Humidity min/max", self._wrap(hum_row))
+        right.addLayout(form)
+        right.addStretch(1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._save_and_close)
+        buttons.rejected.connect(self.reject)
+        right.addWidget(buttons)
+        layout.addLayout(right, 2)
+
+        self._editor_widgets = [
+            self.name_edit, self.unit_edit, self.temp_enabled, self.temp_min,
+            self.temp_max, self.hum_enabled, self.hum_min, self.hum_max,
+        ]
+        self._current_index = -1
+        self._refresh_list()
+        if self._profiles:
+            self.list_widget.setCurrentRow(0)
+        else:
+            self._set_editor_enabled(False)
+
+    @staticmethod
+    def _wrap(inner_layout):
+        w = QWidget()
+        w.setLayout(inner_layout)
+        return w
+
+    def _set_editor_enabled(self, on):
+        for w in self._editor_widgets:
+            w.setEnabled(on)
+
+    def _refresh_list(self):
+        self.list_widget.blockSignals(True)
+        self.list_widget.clear()
+        for p in self._profiles:
+            self.list_widget.addItem(p.name or "(unnamed)")
+        self.list_widget.blockSignals(False)
+
+    @staticmethod
+    def _num(text):
+        text = text.strip()
+        return float(text) if text else None
+
+    def _commit_editor(self):
+        """Copy the editor fields back into the currently selected profile."""
+        if not (0 <= self._current_index < len(self._profiles)):
+            return
+        p = self._profiles[self._current_index]
+        p.name = self.name_edit.text().strip()
+        p.unit = self.unit_edit.currentText()
+        p.temp_enabled = self.temp_enabled.isChecked()
+        p.hum_enabled = self.hum_enabled.isChecked()
+        try:
+            p.temp_min = self._num(self.temp_min.text())
+            p.temp_max = self._num(self.temp_max.text())
+            p.hum_min = self._num(self.hum_min.text())
+            p.hum_max = self._num(self.hum_max.text())
+        except ValueError:
+            # Leave prior numeric values; validation on save will catch bad input.
+            pass
+
+    def _load_editor(self, index):
+        p = self._profiles[index]
+        self.name_edit.setText(p.name)
+        self.unit_edit.setCurrentText(p.unit)
+        self.temp_enabled.setChecked(p.temp_enabled)
+        self.temp_min.setText("" if p.temp_min is None else str(p.temp_min))
+        self.temp_max.setText("" if p.temp_max is None else str(p.temp_max))
+        self.hum_enabled.setChecked(p.hum_enabled)
+        self.hum_min.setText("" if p.hum_min is None else str(p.hum_min))
+        self.hum_max.setText("" if p.hum_max is None else str(p.hum_max))
+
+    def _on_select(self, index):
+        # Persist edits to the profile we are leaving before showing the new one.
+        self._commit_editor()
+        self._refresh_list()
+        self._current_index = index
+        if 0 <= index < len(self._profiles):
+            self._set_editor_enabled(True)
+            self._load_editor(index)
+        else:
+            self._set_editor_enabled(False)
+
+    def _add(self):
+        self._commit_editor()
+        self._profiles.append(FilterProfile(name="New profile", unit=self._default_unit))
+        self._refresh_list()
+        self.list_widget.setCurrentRow(len(self._profiles) - 1)
+
+    def _delete(self):
+        idx = self.list_widget.currentRow()
+        if not (0 <= idx < len(self._profiles)):
+            return
+        del self._profiles[idx]
+        self._current_index = -1
+        self._refresh_list()
+        if self._profiles:
+            self.list_widget.setCurrentRow(min(idx, len(self._profiles) - 1))
+        else:
+            self._set_editor_enabled(False)
+
+    def _save_and_close(self):
+        self._commit_editor()
+        names = set()
+        for p in self._profiles:
+            try:
+                p.validate()
+            except ValueError as e:
+                warning_box(self, "Invalid profile", f"'{p.name or '(unnamed)'}': {e}")
+                return
+            if p.name in names:
+                warning_box(self, "Duplicate name",
+                            f"More than one profile is named '{p.name}'.")
+                return
+            names.add(p.name)
+        self.result_profiles = self._profiles
+        self.accept()
+
+
 class MainWindow(QMainWindow):
 
     CONFIG_FILE = "config.ini"
 
     def __init__(self, *args, **kwargs):
         super(MainWindow, self).__init__(*args, **kwargs)
-        self.database = DewkDB()
+        self.database = DewkDB(self._read_db_path())
         self.dumpfilename = None
         # Active temperature unit ("F"/"C"); default Fahrenheit for the shop.
         self.temp_unit = self._read_temp_unit()
-        # Which table is currently shown, so the unit toggle can re-render it.
+        # Which table is currently shown, so the unit toggle can re-render it,
+        # and the profile whose limits produced the current events view.
         self._current_view = None
+        self._active_profile = None
+        # Saved OOT filter profiles (may fail to load if the file is corrupt).
+        self.profiles = self._load_profiles_safe()
         self.setupUI()
         self.init_statusbar()
+        self._startup_purge()
+
+    def _load_profiles_safe(self):
+        try:
+            return load_profiles()
+        except ValueError as e:
+            # Non-fatal: start with none rather than blocking the whole app.
+            print(f"Could not load filter profiles: {e}")
+            return []
+
+    def _startup_purge(self):
+        """Apply the data-retention policy (purgeDays) once at startup."""
+        days = self._read_config_int("purgeDays", 0)
+        if days <= 0:
+            return
+        try:
+            removed = self.database.purge_older_than(days)
+        except DewkDBError as e:
+            print(f"Startup purge skipped: {e}")
+            return
+        if removed:
+            self.statusLabel.setText(
+                f"Ready — purged {removed} reading(s) older than {days} day(s)")
 
     def _read_temp_unit(self):
         """Read the default temperature unit from config.ini (default 'F')."""
@@ -421,8 +910,35 @@ class MainWindow(QMainWindow):
         except configparser.Error:
             return ""
 
+    def _read_db_path(self):
+        """Read the SQLite path from config.ini (default 'dewkDefaultDB.db')."""
+        config = configparser.ConfigParser()
+        config.optionxform = str
+        try:
+            config.read(self.CONFIG_FILE)
+            path = config.get("default", "dbPath", fallback="").strip()
+        except configparser.Error:
+            path = ""
+        return path or "dewkDefaultDB.db"
+
+    def _read_config_int(self, key, fallback=0):
+        config = configparser.ConfigParser()
+        config.optionxform = str
+        try:
+            config.read(self.CONFIG_FILE)
+            return int(config.get("default", key, fallback=str(fallback)).strip())
+        except (configparser.Error, ValueError):
+            return fallback
+
+    def _write_config_value(self, key, value):
+        """Persist a single [default] key using the PreferencesDialog writer."""
+        dialog = PreferencesDialog(self)
+        existing = dialog._read_config()
+        existing[key] = value
+        dialog._write_config(existing)
+
     def setupUI(self):
-        self.setWindowTitle("The Dewk's Data Base Manager")
+        self.setWindowTitle(dewkMeta.window_title())
 
         ##      Retrieve from device
         retrieveData_btn = QPushButton("&Retrieve from Dewk")
@@ -478,36 +994,6 @@ class MainWindow(QMainWindow):
         view_db_btn.setMaximumWidth(140)
         view_db_btn.setMinimumWidth(140)
 
-        ##      OOT tolerance toggles + min/max entry
-        self.temperature_OOT_toggle = QPushButton("Temperature OOT")
-        self.temperature_OOT_toggle.setCheckable(True)
-        self.temperature_OOT_toggle.setToolTip("Flag temperatures outside min/max")
-        self.temperature_OOT_toggle.setMaximumWidth(140)
-        self.temperature_OOT_toggle.setMinimumWidth(140)
-        self.humidity_OOT_toggle = QPushButton("Humidity OOT")
-        self.humidity_OOT_toggle.setCheckable(True)
-        self.humidity_OOT_toggle.setToolTip("Flag humidity outside min/max")
-        self.humidity_OOT_toggle.setMaximumWidth(140)
-        self.humidity_OOT_toggle.setMinimumWidth(140)
-
-        self.temperature_OOT_min = QLineEdit(self)
-        self.temperature_OOT_min.setPlaceholderText("min")
-        self.temperature_OOT_min.setMaximumWidth(70)
-        self.temperature_OOT_min.setMinimumWidth(70)
-        self.temperature_OOT_max = QLineEdit(self)
-        self.temperature_OOT_max.setPlaceholderText("max")
-        self.temperature_OOT_max.setMaximumWidth(70)
-        self.temperature_OOT_max.setMinimumWidth(70)
-
-        self.humidity_OOT_min = QLineEdit(self)
-        self.humidity_OOT_min.setPlaceholderText("min")
-        self.humidity_OOT_min.setMaximumWidth(70)
-        self.humidity_OOT_min.setMinimumWidth(70)
-        self.humidity_OOT_max = QLineEdit(self)
-        self.humidity_OOT_max.setPlaceholderText("max")
-        self.humidity_OOT_max.setMaximumWidth(70)
-        self.humidity_OOT_max.setMinimumWidth(70)
-
         ##      Layout: left control panel
         lr_split = QHBoxLayout()
         left_side_layout = QVBoxLayout()
@@ -517,60 +1003,98 @@ class MainWindow(QMainWindow):
         left_side_layout.addWidget(self.filter_nickname)
         left_side_layout.addWidget(self.filter_serial)
 
-        temperature_OOT_layout = QHBoxLayout()
-        temperature_OOT_layout.addWidget(self.temperature_OOT_min)
-        temperature_OOT_layout.addWidget(self.temperature_OOT_max)
-        humidity_OOT_layout = QHBoxLayout()
-        humidity_OOT_layout.addWidget(self.humidity_OOT_min)
-        humidity_OOT_layout.addWidget(self.humidity_OOT_max)
-
         left_side_layout.addWidget(self.unit_toggle)
-        left_side_layout.addWidget(self.temperature_OOT_toggle)
-        left_side_layout.addLayout(temperature_OOT_layout)
-        left_side_layout.addWidget(self.humidity_OOT_toggle)
-        left_side_layout.addLayout(humidity_OOT_layout)
-
         left_side_layout.addWidget(view_db_btn)
         left_side_layout.addWidget(find_events_btn)
         left_side_layout.addStretch(1)
         left_side_layout.setContentsMargins(0, 0, 0, 0)
 
-        ##      Layout: right table view
+        ##      Layout: right side — filter-profile button bar over the table.
+        # OOT tolerances used to live on the left panel; they are now named
+        # profiles (Filters menu) surfaced here as one button each.
         self.data_view = QTableView()
         self.model = TableModel([], self._reading_headers())
         self.data_view.setModel(self.model)
         self.data_view.horizontalHeader().setStretchLastSection(True)
 
+        self.filter_bar = QHBoxLayout()
+        self.filter_bar.setContentsMargins(0, 0, 0, 0)
+        filter_bar_widget = QWidget()
+        filter_bar_widget.setLayout(self.filter_bar)
+
+        right_side_layout = QVBoxLayout()
+        right_side_layout.setContentsMargins(0, 0, 0, 0)
+        right_side_layout.addWidget(filter_bar_widget)
+        right_side_layout.addWidget(self.data_view)
+
         lr_split.addLayout(left_side_layout)
-        lr_split.addWidget(self.data_view)
+        lr_split.addLayout(right_side_layout)
         central_widget = QWidget()
         central_widget.setLayout(lr_split)
         self.setCentralWidget(central_widget)
+        self._rebuild_filter_bar()
 
         ##      Menu bar
-        btn_action_bkup = QAction("&Back up data base", self)
-        btn_action_bkup.setStatusTip("Exports DB to path of choice.")
-        btn_action_bkup.triggered.connect(self.onBtnActionFileClick)
-        btn_action_restore = QAction("&Restore data base", self)
-        btn_action_restore.triggered.connect(self.onBtnActionRestore)
+        menu = self.menuBar()
+
+        # --- File: database location, backup/restore, Excel export ----------
+        file_menu = menu.addMenu("&File")
+        act_choose_db = QAction("&Choose database…", self)
+        act_choose_db.setStatusTip("Pick or create the SQLite database this app uses.")
+        act_choose_db.triggered.connect(self.chooseDatabase)
+        act_backup = QAction("&Back up database…", self)
+        act_backup.setStatusTip("Write a consistent copy of the database to a path of choice.")
+        act_backup.triggered.connect(self.onBtnActionFileClick)
+        act_restore = QAction("&Restore database…", self)
+        act_restore.setStatusTip("Switch to a previously backed-up database file.")
+        act_restore.triggered.connect(self.onBtnActionRestore)
+        file_menu.addAction(act_choose_db)
+        file_menu.addAction(act_backup)
+        file_menu.addAction(act_restore)
+        file_menu.addSeparator()
+        export_menu = file_menu.addMenu("&Export")
+        act_export_view = QAction("Current view to &Excel…", self)
+        act_export_view.triggered.connect(self.exportCurrentView)
+        act_export_form = QAction("Blank &form…", self)
+        act_export_form.triggered.connect(self.exportBlankForm)
+        export_menu.addAction(act_export_view)
+        export_menu.addAction(act_export_form)
+
+        # --- Settings: preferences, device settings, port reset, purge ------
+        settings_menu = menu.addMenu("&Settings")
         btn_preferences = QAction("&Preferences", self)
         btn_preferences.triggered.connect(self.onBtnActionPreferencesClick)
+        act_device = QAction("&Device settings…", self)
+        act_device.setStatusTip("Read and change settings on the DewK 1620.")
+        act_device.triggered.connect(self.deviceSettings)
         btn_reset_port = QAction("&Reset serial port", self)
         btn_reset_port.setStatusTip(
             "Re-enumerate the USB serial adapter if the port is stuck (needs admin)."
         )
         btn_reset_port.triggered.connect(self.resetSerialPort)
+        act_purge = QAction("&Purge old data now…", self)
+        act_purge.setStatusTip("Permanently delete readings older than a chosen age.")
+        act_purge.triggered.connect(self.purgeNow)
+        settings_menu.addAction(btn_preferences)
+        settings_menu.addAction(act_device)
+        settings_menu.addAction(btn_reset_port)
+        settings_menu.addSeparator()
+        settings_menu.addAction(act_purge)
+
+        # --- Filters: manage profiles + one action per saved profile --------
+        self.filters_menu = menu.addMenu("Fi&lters")
+        self._rebuild_filters_menu()
+
+        # --- View: sensor roster --------------------------------------------
+        view_menu = menu.addMenu("&View")
+        act_sensors = QAction("&Known sensors…", self)
+        act_sensors.triggered.connect(self.knownSensors)
+        view_menu.addAction(act_sensors)
+
         btn_about = QAction("&About", self)
         btn_about.triggered.connect(self.about)
         btn_help = QAction("&Help", self)
         btn_help.triggered.connect(self.help)
-        menu = self.menuBar()
-        file_menu = menu.addMenu("&File")
-        file_menu.addAction(btn_action_bkup)
-        file_menu.addAction(btn_action_restore)
-        settings_menu = menu.addMenu("&Settings")
-        settings_menu.addAction(btn_preferences)
-        settings_menu.addAction(btn_reset_port)
         menu.addAction(btn_about)
         menu.addAction(btn_help)
 
@@ -585,9 +1109,48 @@ class MainWindow(QMainWindow):
         self.status.addPermanentWidget(self.progress_bar)
 
     # ---- menu handlers -----------------------------------------------------
-    def onBtnActionFileClick(self, c):
-        print("click: ", c)
-        # TODO: DB backup to a chosen path.
+    def onBtnActionFileClick(self, checked=False):
+        """Back up database — write a consistent copy to a chosen path."""
+        suggested = f"{Path(self.database.filename).stem}-backup-" \
+                    f"{DewkDB.todaysdate()}.db"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Back up database", suggested, "SQLite database (*.db)")
+        if not path:
+            return
+        try:
+            dest = self.database.backup(path)
+        except DewkDBError as e:
+            critical_box(self, "Backup failed", str(e))
+            return
+        info_box(self, "Backup complete", f"Database backed up to:\n{dest}")
+
+    def chooseDatabase(self, checked=False):
+        """Pick or create the SQLite database this app uses; persist the choice."""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Choose database", self.database.filename,
+            "SQLite database (*.db)",
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if not path:
+            return
+        self._reopen_database(path)
+
+    def _reopen_database(self, path):
+        """Switch the active database to `path`, persist it, and refresh."""
+        try:
+            new_db = DewkDB(path)
+        except DewkDBError as e:
+            critical_box(self, "Cannot open database", str(e))
+            return
+        try:
+            self.database.close()
+        except Exception:
+            pass
+        self.database = new_db
+        self._write_config_value("dbPath", path)
+        self.statusLabel.setText(f"Ready — database: {path}")
+        # Show the new DB's contents if a readings view was up.
+        if self._current_view == "readings":
+            self.viewDBBtn()
 
     def onBtnActionPreferencesClick(self, c):
         # Edit config.ini (COM port, baud, parity, timeout, flow control) and
@@ -605,19 +1168,175 @@ class MainWindow(QMainWindow):
                 self._refresh_unit_toggle()
                 self._rerender_current_view()
 
-    def onBtnActionRestore(self, c):
-        print("Restore Backup")
+    def onBtnActionRestore(self, checked=False):
+        """Restore — point the app at a previously backed-up database file."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Restore database", "", "SQLite database (*.db)")
+        if not path:
+            return
+        answer = message_box(
+            self, QMessageBox.Icon.Question, "Restore database",
+            f"Use this file as the active database?\n\n{path}\n\n"
+            "The current database file is left untouched; the app simply "
+            "switches to the selected one.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._reopen_database(path)
 
     def resetSerialPort(self, c=None):
         # Recover the saved port when it's wedged (e.g. after a failed run left
         # the CH340 driver faulted). Offer_port_reset handles the empty-port case.
         offer_port_reset(self, self._read_port())
 
-    def about(self):
-        info_box(self, "About", "The Dewk's Data Base Manager")
+    # ---- export ------------------------------------------------------------
+    def exportCurrentView(self, checked=False):
+        """Write the rows currently in the table to a formatted .xlsx file."""
+        rows = self.model.rows()
+        if not rows:
+            warning_box(self, "Nothing to export",
+                        "There is no data in the table. Run “View from DB” or a "
+                        "filter first.")
+            return
+        title = "DewK events" if self._current_view == "events" else "DewK readings"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export to Excel", f"dewk-{DewkDB.todaysdate()}.xlsx",
+            "Excel workbook (*.xlsx)")
+        if not path:
+            return
+        try:
+            dewkExport.export_readings(rows, self.model.headers(), path, title=title)
+        except Exception as e:
+            critical_box(self, "Export failed", f"Could not write the file:\n{e}")
+            return
+        info_box(self, "Export complete", f"Saved:\n{path}")
 
-    def help(self):
-        print("help")
+    def exportBlankForm(self, checked=False):
+        """Write an empty, printable log form to a chosen .xlsx file."""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export blank form", "dewk-log-form.xlsx",
+            "Excel workbook (*.xlsx)")
+        if not path:
+            return
+        try:
+            dewkExport.export_blank_form(path)
+        except Exception as e:
+            critical_box(self, "Export failed", f"Could not write the file:\n{e}")
+            return
+        info_box(self, "Export complete", f"Saved blank form:\n{path}")
+
+    # ---- device / roster / maintenance dialogs -----------------------------
+    def deviceSettings(self, checked=False):
+        DeviceSettingsDialog(self, port=self._read_port()).exec()
+
+    def knownSensors(self, checked=False):
+        SensorListDialog(self.database, self).exec()
+
+    def purgeNow(self, checked=False):
+        """Prompt for an age and permanently delete readings older than it."""
+        default_days = self._read_config_int("purgeDays", 0)
+        days, ok = QInputDialog.getInt(
+            self, "Purge old data",
+            "Delete readings older than how many days?\n"
+            "(This is permanent — back up first.)",
+            value=default_days or 365, min=1, max=100000)
+        if not ok:
+            return
+        answer = message_box(
+            self, QMessageBox.Icon.Warning, "Confirm purge",
+            f"Permanently delete all readings older than {days} day(s)?\n\n"
+            "This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            removed = self.database.purge_older_than(days)
+        except DewkDBError as e:
+            critical_box(self, "Purge failed", str(e))
+            return
+        info_box(self, "Purge complete", f"Deleted {removed} reading(s).")
+        if self._current_view == "readings":
+            self.viewDBBtn()
+
+    # ---- filter profiles ---------------------------------------------------
+    def manageProfiles(self, checked=False):
+        dialog = FilterProfileDialog(self.profiles, self.temp_unit, self)
+        if dialog.exec():
+            self.profiles = dialog.result_profiles
+            try:
+                save_profiles(self.profiles)
+            except OSError as e:
+                critical_box(self, "Could not save profiles", str(e))
+            self._rebuild_filter_bar()
+            self._rebuild_filters_menu()
+
+    def applyProfile(self, profile):
+        self.findEventsBtn(profile)
+
+    def _clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def _rebuild_filter_bar(self):
+        """Rebuild the row of one-click filter buttons from saved profiles."""
+        self._clear_layout(self.filter_bar)
+        if not self.profiles:
+            hint = QLabel("No filter profiles — add them in Filters ▸ Manage profiles…")
+            hint.setStyleSheet("color: gray;")
+            self.filter_bar.addWidget(hint)
+            self.filter_bar.addStretch(1)
+            return
+        for profile in self.profiles:
+            btn = QPushButton(profile.name)
+            btn.setToolTip(self._profile_tooltip(profile))
+            btn.clicked.connect(lambda _checked=False, p=profile: self.applyProfile(p))
+            self.filter_bar.addWidget(btn)
+        self.filter_bar.addStretch(1)
+
+    def _rebuild_filters_menu(self):
+        """Rebuild the Filters menu: Manage… plus one action per profile."""
+        self.filters_menu.clear()
+        act_manage = QAction("&Manage profiles…", self)
+        act_manage.triggered.connect(self.manageProfiles)
+        self.filters_menu.addAction(act_manage)
+        if self.profiles:
+            self.filters_menu.addSeparator()
+            for profile in self.profiles:
+                act = QAction(profile.name, self)
+                act.setToolTip(self._profile_tooltip(profile))
+                act.triggered.connect(
+                    lambda _checked=False, p=profile: self.applyProfile(p))
+                self.filters_menu.addAction(act)
+
+    @staticmethod
+    def _profile_tooltip(profile):
+        parts = []
+        t = profile.temp_limits()
+        if t:
+            parts.append(f"Temp {t[0]:g}–{t[1]:g}°{profile.unit}")
+        h = profile.hum_limits()
+        if h:
+            parts.append(f"Humidity {h[0]:g}–{h[1]:g}%")
+        return " · ".join(parts) or "No bands set"
+
+    def about(self, checked=False):
+        AboutDialog(self).exec()
+
+    def help(self, checked=False):
+        info_box(
+            self, "Help",
+            "Retrieve pulls logs off the DewK over serial; View from DB shows "
+            "stored readings for the date range and sensor filters. Filter "
+            "profiles (Filters menu) flag out-of-tolerance periods and gaps. "
+            "Use File ▸ Export to save to Excel, and Settings ▸ Preferences to "
+            "configure the serial port, units and data retention."
+        )
 
     def progressbar_fill(self, fill):
         """Change status bar fill amount."""
@@ -723,7 +1442,7 @@ class MainWindow(QMainWindow):
         if self._current_view == "readings":
             self.viewDBBtn()
         elif self._current_view == "events":
-            self.findEventsBtn()
+            self.findEventsBtn(self._active_profile)
 
     def _display_readings(self, rows):
         """Copy reading rows, converting the temperature column to the unit."""
@@ -736,18 +1455,6 @@ class MainWindow(QMainWindow):
                 row[TEMP_COLUMN] = c_to_f(row[TEMP_COLUMN])
             out.append(row)
         return out
-
-    @staticmethod
-    def _read_limits(min_edit, max_edit):
-        """Parse numeric (low, high) tolerance from two line edits."""
-        try:
-            low = float(min_edit.text())
-            high = float(max_edit.text())
-        except ValueError:
-            raise ValueError("Enter numeric min and max tolerance values.")
-        if low > high:
-            raise ValueError("Tolerance min must not be greater than max.")
-        return low, high
 
     # ---- table buttons -----------------------------------------------------
     def viewDBBtn(self, c=None):
@@ -762,35 +1469,41 @@ class MainWindow(QMainWindow):
 
         self.statusLabel.setText(f"Ready — {len(data)} reading(s)")
 
-    def findEventsBtn(self, c=None):
+    def findEventsBtn(self, profile=None):
+        """Show OOT/gap events for the current range.
+
+        With a FilterProfile, the profile's tolerance bands (in its own unit)
+        flag out-of-tolerance periods. Without one (the left-panel "Find
+        events" button), only reading gaps are reported. Called both from a
+        QAction/clicked signal (which passes a bool) and from applyProfile, so
+        a non-profile argument is treated as "no profile".
+        """
+        if not isinstance(profile, FilterProfile):
+            profile = None
+        self._active_profile = profile
         self.statusLabel.setText("Analyzing readings...")
         self._current_view = "events"
         start, end = self._range_bounds()
         nickname, serial = self._sensor_filters()
 
-        try:
-            temp_limits = None
-            if self.temperature_OOT_toggle.isChecked():
-                temp_limits = self._read_limits(
-                    self.temperature_OOT_min, self.temperature_OOT_max)
-            hum_limits = None
-            if self.humidity_OOT_toggle.isChecked():
-                hum_limits = self._read_limits(
-                    self.humidity_OOT_min, self.humidity_OOT_max)
-        except ValueError as err:
-            self.statusLabel.setText("Ready")
-            warning_box(self, "Invalid tolerance", str(err))
-            return
+        if profile is not None:
+            temp_limits = profile.temp_limits()
+            hum_limits = profile.hum_limits()
+            unit = profile.unit
+        else:
+            temp_limits = hum_limits = None
+            unit = self.temp_unit
 
         cursor = self.database.get_readings(start, end, nickname, serial)
         rows = self.database.get_all_data_lines(cursor)
-        # temp_limits are typed in the active unit; detect_events converts them
-        # to stored °C for comparison and reports the event in that unit.
+        # Limits are given in the profile's unit; detect_events converts them to
+        # stored °C for comparison and reports the event in that unit.
         events = detect_events(rows, temp_limits=temp_limits,
-                               hum_limits=hum_limits, temp_unit=self.temp_unit)
+                               hum_limits=hum_limits, temp_unit=unit)
 
         self._show_table(events_to_rows(events), list(EVENT_COLUMNS))
-        self.statusLabel.setText(f"Ready — {len(events)} event(s) found")
+        suffix = f" [{profile.name}]" if profile else ""
+        self.statusLabel.setText(f"Ready — {len(events)} event(s){suffix}")
 
 
 if __name__ == '__main__':
