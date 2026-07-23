@@ -29,6 +29,16 @@ EVENT_COLUMNS = (
 _TS_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
+def c_to_f(celsius):
+    """Convert degrees Celsius to Fahrenheit."""
+    return celsius * 9 / 5 + 32
+
+
+def f_to_c(fahrenheit):
+    """Convert degrees Fahrenheit to Celsius."""
+    return (fahrenheit - 32) * 5 / 9
+
+
 def _parse_ts(value):
     if isinstance(value, datetime):
         return value
@@ -56,8 +66,12 @@ def _group_by_sensor(rows):
     return groups
 
 
-def _threshold_runs(group, value_index, low, high, event_type, unit):
-    """Find contiguous runs of readings whose value is outside [low, high]."""
+def _threshold_runs(group, value_index, low, high, event_type, unit, display=None):
+    """Find contiguous runs of readings whose value is outside [low, high].
+
+    Comparisons always use the stored value/limits (temperature in °C). `display`
+    optionally converts value + limits for the human-readable detail string only.
+    """
     events = []
     run = None  # (start_row, end_row, worst_value)
     for row in group:
@@ -73,16 +87,18 @@ def _threshold_runs(group, value_index, low, high, event_type, unit):
                 if abs(value - center) > abs(run[2] - center):
                     run[2] = value
         elif run is not None:
-            events.append(_make_threshold_event(run, event_type, low, high, unit))
+            events.append(_make_threshold_event(run, event_type, low, high, unit, display))
             run = None
     if run is not None:
-        events.append(_make_threshold_event(run, event_type, low, high, unit))
+        events.append(_make_threshold_event(run, event_type, low, high, unit, display))
     return events
 
 
-def _make_threshold_event(run, event_type, low, high, unit):
+def _make_threshold_event(run, event_type, low, high, unit, display=None):
     start_row, end_row, worst = run
     start, end = _parse_ts(start_row[TS]), _parse_ts(end_row[TS])
+    if display is not None:
+        worst, low, high = display(worst), display(low), display(high)
     return {
         "nickname": start_row[NICKNAME],
         "serial": start_row[SERIAL],
@@ -134,23 +150,37 @@ def _gap_events(group, gap_factor):
 
 
 def detect_events(rows, temp_limits=None, hum_limits=None, gap_factor=1.5,
-                  detect_gaps=True):
+                  detect_gaps=True, temp_unit="C"):
     """Return report-ready events for the given readings.
 
     rows        : reading rows in DewkDB.READING_COLUMNS order.
-    temp_limits : (low, high) to flag temperature OOT, or None to skip.
+    temp_limits : (low, high) to flag temperature OOT, or None to skip. These are
+                  interpreted in `temp_unit` (readings are stored in °C).
     hum_limits  : (low, high) to flag humidity OOT, or None to skip.
     gap_factor  : a gap is flagged when a timestamp jump exceeds
-                  gap_factor x the sensor's median cadence.
+                  gap_factor x the sensor's configured cadence.
     detect_gaps : set False to skip gap detection.
+    temp_unit   : "C" or "F" -- the unit temp_limits are given in and that
+                  temperature events are reported in.
 
     Events are returned sorted by start time, then sensor serial.
     """
+    if temp_unit == "F":
+        temp_unit_label = "°F"
+        temp_display = c_to_f
+        temp_c_limits = ((f_to_c(temp_limits[0]), f_to_c(temp_limits[1]))
+                         if temp_limits is not None else None)
+    else:
+        temp_unit_label = "°C"
+        temp_display = None
+        temp_c_limits = temp_limits
+
     events = []
     for group in _group_by_sensor(rows).values():
-        if temp_limits is not None:
-            events += _threshold_runs(group, TEMPERATURE, temp_limits[0],
-                                      temp_limits[1], "Temp OOT", "°C")
+        if temp_c_limits is not None:
+            events += _threshold_runs(group, TEMPERATURE, temp_c_limits[0],
+                                      temp_c_limits[1], "Temp OOT",
+                                      temp_unit_label, temp_display)
         if hum_limits is not None:
             events += _threshold_runs(group, HUMIDITY, hum_limits[0],
                                       hum_limits[1], "Humidity OOT", "%")

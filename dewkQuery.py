@@ -1,299 +1,228 @@
-# Comm
-import configparser
-import serial
-import math
-from PyQt6.QtCore import *
-#from PyQt6.QtWidgets import *
-# import os
-# from termcolor import colored
-# import subprocess
-# import csv
-#  import re
-# import codecs
-from datetime import datetime
-from datetime import timedelta
-#import xlsxwriter
-# from xlsx1620format import ExcelFromCSV_1620A
-# from interpreter import *
-# import struct
-# os.system('color')
+"""Serial communication with the Fluke/Hart Scientific DewK 1620A.
 
-    
-    
-# # # # # # # # # ## ##  # # # 
-programExit = False
-# # # Opening Serial Ports # # #
+The Query class talks SCPI-ish commands over RS-232 to pull logged data as a
+binary .loo dump. It is designed so the GUI can surface problems instead of the
+process exiting: every reachable failure raises DewkCommError, which the GUI
+catches and reports.
+"""
+import configparser
+import math
+
+import serial
+
+
+class DewkCommError(Exception):
+    """Raised for any recoverable problem talking to the DewK device."""
+
 
 class Query:
-    def __init__(self):
-        #self.query_return = pyqtSignal(bool)
-        self.connectedSuccessfully = False
-        SelectedSettings = 'default'
-        # # # Reading Configs # # #
-        self.config = configparser.ConfigParser()
-        self.config.read("config.ini")
-        # Setting configuration values
-        self.PORT = self.config[SelectedSettings]['port']
-        self.BAUD = self.config[SelectedSettings]['baud']
-        self.PARITY = self.config[SelectedSettings]['parity']
-        self.BITE_SIZE = self.config[SelectedSettings]['biteSize']
-        self.STOP_BITS = self.config[SelectedSettings]['stopBits']
-        self.TIMEOUT = self.config[SelectedSettings]['timeOut']
-        self.XON_XOFF = self.config[SelectedSettings]['xOnOff']
-        self.RTSCTS = self.config[SelectedSettings]['rtscts']
-        # Data settings
-        self.encodingType = self.config[SelectedSettings]['type']
-        self.encodingError = self.config[SelectedSettings]['error']
-        ## Might remove the below if statement and add it to each function that requires
-        ## to open the connection so the connection can stay closed by default
-        #self.serialConnection = serial.Serial('COM8')
-        self.serialConnection = serial.Serial(
-            self.PORT,
-            self.BAUD,
-            bytesize=int(self.BITE_SIZE),
-            parity=self.PARITY,
-            stopbits=int(self.STOP_BITS),
-            timeout=float(self.TIMEOUT)
-        )
-            # , xonxoff=bool(self.XON_XOFF)
-            # , rtscts=bool(self.RTSCTS)
-            # , write_timeout=3
-        # )
-        
-        # self.serialConnection.port = self.PORT
-        # self.serialConnection.baudrate = self.BAUD
-        # self.serialConnection.bytesize = serial.EIGHTBITS
-        # self.serialConnection.parity = serial.PARITY_NONE
-        # self.serialConnection.stopbits = serial.STOPBITS_ONE
-        
-        if not self.testSerialComms():
-            exit()
-        
-        self.progress = 0
-    
-    def testSerialComms(self):
+    CONFIG_FILE = "config.ini"
+
+    def __init__(self, settings_section="default", overrides=None):
+        # Reads config only. The port is NOT opened here so that constructing a
+        # Query never blocks or raises just because the device is unplugged.
+        # `overrides` lets a caller (e.g. the Preferences dialog) test settings
+        # that have not been saved to config.ini yet, without touching the file.
+        self.settings_section = settings_section
+        self._load_config(settings_section, overrides)
+
+        # Build the connection object closed; connect() opens it.
+        self.serialConnection = serial.Serial()
+        self._apply_config_to_connection()
+
+    # ---- configuration -----------------------------------------------------
+    def _load_config(self, section, overrides=None):
+        config = configparser.ConfigParser()
+        config.optionxform = str  # preserve camelCase keys (biteSize, timeOut, ...)
+        if not config.read(self.CONFIG_FILE):
+            raise DewkCommError(
+                f"Could not read configuration file '{self.CONFIG_FILE}'."
+            )
+        if section not in config:
+            raise DewkCommError(
+                f"Configuration section '{section}' not found in {self.CONFIG_FILE}."
+            )
+        cfg = dict(config[section])
+        if overrides:
+            cfg.update({k: str(v) for k, v in overrides.items() if v is not None})
+        try:
+            self.PORT = cfg["port"]
+            self.BAUD = int(cfg["baud"])
+            self.PARITY = cfg["parity"]
+            self.BITE_SIZE = int(cfg["biteSize"])
+            self.STOP_BITS = int(cfg["stopBits"])
+            self.TIMEOUT = float(cfg["timeOut"])
+            self.XON_XOFF = self._config_bool(cfg.get("xOnOff", "0"))
+            self.RTSCTS = self._config_bool(cfg.get("rtscts", "0"))
+            self.encodingType = cfg.get("type", "utf-8")
+            self.encodingError = cfg.get("error", "strict")
+        except KeyError as missing:
+            raise DewkCommError(
+                f"Missing configuration key {missing} in section '{section}'."
+            )
+        except ValueError as bad:
+            raise DewkCommError(f"Invalid configuration value: {bad}")
+
+    @staticmethod
+    def _config_bool(value):
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+    def _apply_config_to_connection(self):
+        c = self.serialConnection
+        c.port = self.PORT
+        c.baudrate = self.BAUD
+        c.bytesize = self.BITE_SIZE
+        c.parity = self.PARITY
+        c.stopbits = self.STOP_BITS
+        c.timeout = self.TIMEOUT
+        c.xonxoff = self.XON_XOFF
+        c.rtscts = self.RTSCTS
+
+    # ---- connection lifecycle ---------------------------------------------
+    def connect(self):
+        """Open the port and confirm the DewK is responding."""
         try:
             if self.serialConnection.is_open:
-                print('Seria comms where already open.')
                 self.serialConnection.close()
-                self.serialConnection.open()
-                self.serialConnection.close()
-                if not self.dewk_init():
-                    print('comm_error')
-                    exit()
-            else:
-                self.serialConnection.open()
-                self.serialConnection.close()
-                if not self.dewk_init():
-                    print('comm_error')
-                    exit()
-            return True
+            self.serialConnection.open()
+            # Flush any bytes left over from a previous (possibly aborted) dump
+            # so the handshake below reads a fresh reply and not stale data.
+            self.serialConnection.reset_input_buffer()
+            self.serialConnection.reset_output_buffer()
         except serial.SerialException as e:
-            print('Serial communications can\'t be properly established.')
-            print(e)
-            return False
-            
-            
-    def say(self,msg=''):
+            raise DewkCommError(
+                f"Could not open serial port '{self.PORT}': {e}. "
+                f"Make sure the DewK is on and connected to {self.PORT}, and "
+                f"that no other program (or a previous run) is holding the port."
+            )
+        if not self.dewk_init():
+            self.close()
+            raise DewkCommError(
+                f"Opened {self.PORT} but the DewK did not respond as expected. "
+                "Check the cable, that the port matches the device, and that "
+                "the device is on."
+            )
+        return True
+
+    def close(self):
+        if self.serialConnection.is_open:
+            self.serialConnection.close()
+
+    def __enter__(self):
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    # ---- low-level I/O -----------------------------------------------------
+    def say(self, msg=''):
         try:
             if not self.serialConnection.is_open:
                 self.serialConnection.open()
             self.serialConnection.write(msg.encode())
-            self.serialConnection.close()
             return True
-        except:
-            if self.serialConnection.is_open:
-                self.serialConnection.close()
-            return False
-            
+        except serial.SerialException as e:
+            raise DewkCommError(f"Failed to send command to DewK: {e}")
+
     def listen(self, bytesToRead=1, return_bytes=False):
         try:
             if not self.serialConnection.is_open:
                 self.serialConnection.open()
             msg = self.serialConnection.read(size=bytesToRead)
-            #self.serialConnection.close()
-            if return_bytes is True:
-                return msg
-            else:
-                return msg.decode()
-        except serial.SerialException as ex:
-            print(f'Exception occurred during listen() MORE INFO : {ex}')
-            if self.serialConnection.is_open:
-                self.serialConnection.close()
-            return None
-        
-    def listen_until(self, expecting= b'\r', bytesToRead= None, return_bytes=False):
-        #try:
-        if not self.serialConnection.is_open:
-            self.serialConnection.open()
-        msg = self.serialConnection.read_until(expected=expecting, size=bytesToRead)
-        #self.serialConnection.close()
-        print(msg)
-        if return_bytes is True:
-            return msg
-        else:
-            return msg.decode()
-    
+        except serial.SerialException as e:
+            raise DewkCommError(f"Failed to read from DewK: {e}")
+        return msg if return_bytes else msg.decode()
+
+    def listen_until(self, expecting=b'\r', bytesToRead=None, return_bytes=False):
+        try:
+            if not self.serialConnection.is_open:
+                self.serialConnection.open()
+            msg = self.serialConnection.read_until(expected=expecting, size=bytesToRead)
+        except serial.SerialException as e:
+            raise DewkCommError(f"Failed to read from DewK: {e}")
+        return msg if return_bytes else msg.decode()
+
     def dewk_init(self):
+        # Clear the input in case stale bytes are still queued, ask whether
+        # continuous initiation is on, and read the whole reply line so a
+        # trailing CR/LF or leftover byte can't be mistaken for the answer.
+        if self.serialConnection.is_open:
+            self.serialConnection.reset_input_buffer()
         self.say('INIT:CONT?\r\n')
-        r = self.listen(1)
-        if r == '1':
-            print(f'good init is {r}')
-            
-            return True
-        else:
-            print(f'bad init is {r}')
-            
-            return False
-        
-        return r
-        ##########################################################################
+        reply = self.listen_until(expecting=b'\n').strip()
+        return reply.startswith('1')
+
+    # ---- data record protocol ---------------------------------------------
     def open_data_range(self, datarange):
         # datarange format "yyyy,mm,dd,hh,mm,ss,yyyy,mm,dd,hh,mm,ss"
         self.say(f"DATA:RECORD:OPEN {datarange}\r\n")
-        
+
     def leftToRead(self):
         self.say('DATA:RECORD:OPEN?\r\n')
-        #answer = self.listen_until(expecting='\r')
-        tNow = datetime.now()
-        t30sLater  = timedelta(seconds=3)+tNow
-        while True: ############ TODO PROPER ERROR HANDLING
-            answer = self.listen_until( return_bytes= True)#expecting= '\r',
-            print(answer)# = int(answer)
-            if len(answer) == 0:
-                print('NO DATA WAS OPENED')
-            else:
-                return int(answer)
-                
-            if datetime.now() >= t30sLater:
-                print('leftToRead() timed out, exceptional.')
-                exit() 
-                break
-            
-    ## HOW MUCH DATA
-    
-    ########   STEP  ONE
-    def captureBlockSize(self):
-        blockSize = self.listen_until(expecting= b',', return_bytes= True)
-        blockSize = int(blockSize[:-1])
-        return blockSize
-        
-    #########      STEP    TWO
-    def removeheader(self):
-        header = self.listen(bytesToRead=3, return_bytes=True)
-        return header
-    
+        answer = self.listen_until(return_bytes=True)
+        if len(answer) == 0:
+            raise DewkCommError(
+                "DewK reported no data for the selected range (empty response)."
+            )
+        try:
+            return int(answer)
+        except ValueError:
+            raise DewkCommError(
+                f"Unexpected response when asking how much data to read: {answer!r}"
+            )
+
     def nextBlock(self):
         self.say("DATA:RECORD:READ?\r\n")
-    
-    #########      STEP    THREE   
-    ## read block of data
-    def readBlock(self, blockSize=256):
-        dada = self.listen(blockSize, return_bytes=True)
-        
-        return dada
-    ##########              DUMP                   #########            #############     ########
-    
-    def progress_counter(self, tot, curpos):
-        
+
+    def captureBlockSize(self):
+        block_size = self.listen_until(expecting=b',', return_bytes=True)
         try:
-            pp = curpos/tot*100
-            print(f"progress: {pp}%")
-            
-            return pp
-        except:
-            print("ERROR progress")
-            pass
-            
-    def testdumpbar(self):
-        self.start_sig.emit()
-        completion = 0
-        while completion <= 100:
-            completion += 5
-            #self.progress_sig.setValue(completion)
-            self.progress_sig.emit(completion)
-            sleep(0.1)
-            #QTimer.singleShot(2000, Qt.TimerType.VeryCoarseTimer, lambda: self.btn.setDisabled(False))
-        self.finish_sig.emit()
-        
+            return int(block_size[:-1])
+        except ValueError:
+            raise DewkCommError(
+                f"Could not read block size from DewK response: {block_size!r}"
+            )
+
+    def removeheader(self):
+        # Discards the " #11 " style header that precedes each data block.
+        return self.listen(bytesToRead=3, return_bytes=True)
+
+    def readBlock(self, blockSize=256):
+        return self.listen(blockSize, return_bytes=True)
+
+    # ---- dump orchestration ------------------------------------------------
     def dumpDewk(self, datarange):
-        # progress_percent = pyqtSignal(int) # later figure out this aint it
-        # dumpfilename = pyqtSignal(str) # later figure out this aint it
-        # if eval(self.dewk_init()) != 1:
-            # return None
-        # Ask dewk to open data in date range
-        self.open_data_range(datarange) #"2023,5,1,0,0,0,2023,5,29,0,0,0"
-        # Ask dewk the total size of message and it returns int representing bytes quantity
-        tot_to_read = self.leftToRead()
-        # calculate the number of repetitions required to read all blocks
-        # each block is maximum 256 + 7 bytes in size 
-        # the first 5 to 7 bytes carry the block size (last block will most likely not be 256bytes)
-        # and the string " #11 "  for some reason idk ask some ancient wise Hart Scientific engineers (FLuke)
-        if not tot_to_read == None: #TODO proper error handling maybe? who cares?
-            tot_blocks = math.ceil(tot_to_read/256)
-        else:
-            print('fousur')
-            exit()
-        
-        # Creates a file with .loo extension that will serve as a place to shit all these bytes into
-        filename = f'{datetime.now().strftime("%y%j%H%M%S")}.loo'
-        # Open the file .loo and begin dumping by iterating for each block calculated 
-        with open(filename, 'bw') as dumpfile:
-            for block in range(tot_blocks):
-                # Ask dewk to send one block of data
-                # for each repetition of this command dewk will spit out the subsequent block
-                self.nextBlock()
-                # Reads and returns in int digits at beginning of message before the comma in the header representing the block byte amount
-                size = self.captureBlockSize()
-                
-                # Reads the rest of the block's header #11 so that it doesn't ruin the data
-                header = self.removeheader()
-                # Read up to whatever the block size captureBlockSize() found
-                data_block = self.readBlock(size)
-                
-                # writes data block into file as BYTES
-                if data_block is not None:
-                    dumpfile.write(data_block)
-                # for block repeats until all blocks are written
-        # Return name of file where data was dumped
-        #dumpfilename.emit(filename)
-        return filename
-        
-    
-    
-## TODO fir test of progress bar
-class NoQuery(QObject):
-    start_sig = pyqtSignal()
-    progress_sig = pyqtSignal(int)
-    finish_sig = pyqtSignal()
-    
-    @pyqtSlot()
-    def run(self):
-        self.start_sig.emit()
-        completion = 0
-        while completion <= 100:
-            print(completion, " c")
-            completion += 5
-            #self.progress_sig.setValue(completion)
-            self.progress_sig.emit(completion)
-            sleep(0.1)
-            #QTimer.singleShot(2000, Qt.TimerType.VeryCoarseTimer, lambda: self.btn.setDisabled(False))
-        self.finish_sig.emit()
-        
-        
-        
+        """Pull the given date range into a .loo file and return its name."""
+        from datetime import datetime
+
+        try:
+            self.connect()
+
+            self.open_data_range(datarange)
+            tot_to_read = self.leftToRead()
+            # Each block is up to 256 data bytes preceded by a short header.
+            tot_blocks = math.ceil(tot_to_read / 256)
+
+            filename = f'{datetime.now().strftime("%y%j%H%M%S")}.loo'
+            with open(filename, 'bw') as dumpfile:
+                for _ in range(tot_blocks):
+                    self.nextBlock()
+                    size = self.captureBlockSize()
+                    self.removeheader()
+                    data_block = self.readBlock(size)
+                    if data_block:
+                        dumpfile.write(data_block)
+            return filename
+        finally:
+            self.close()
+
+
 if __name__ == '__main__':
-    
-    q=Query()
-    
-    fn = q.dumpDewk("2024,10,19,0,0,0,2025,10,19,0,0,0")
-    print(fn)
-    
-    
-    # q.open_data_range("2024,10,19,0,0,0,2025,10,19,0,0,0")
-    # q.say('DATA:RECORD:OPEN?\r\n')
-    # rec = q.listen()
-    # print(rec)
-    input('>>> ')
-    
-    
+    try:
+        q = Query()
+        fn = q.dumpDewk("2024,10,19,0,0,0,2025,10,19,0,0,0")
+        print(fn)
+    except DewkCommError as err:
+        print(f"DewK communication error: {err}")
