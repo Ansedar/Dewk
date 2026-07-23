@@ -11,10 +11,6 @@ from dewkConstants import MarkerBytes
 
 class Interpreter(dewkDataDecompress.DecompressToDB):
 
-    def print_data(self):
-        for key in self.final_data.keys():
-            print(self.final_data[key])
-
     def to_db_blocks(self):
         """Yield Qt-free dicts ready for DewkDB.store_blocks().
 
