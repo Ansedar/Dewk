@@ -1,0 +1,4 @@
+- replace wmi on Linux version for reset code (if necessary)
+- ensure Linux system can use libusb
+- use serial.tools.list_ports so user can select available ports and there's no confusion between Linux and windows nomenclatures
+- (both OS) USB adapter drivers optimization (not very important)
