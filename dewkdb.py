@@ -1,5 +1,13 @@
 import sqlite3
 from datetime import datetime, timedelta
+from pathlib import Path
+
+# Nickname given to readings logged while no sensor was attached to a channel.
+# The DewK still records a constant sentinel (e.g. 1.27 C / 12.7 %) in that
+# case; those rows are kept so a disconnected period is visible in the data
+# instead of silently missing, but they carry no sensor serial, which is how
+# dewkAnalysis tells them apart from real measurements.
+NO_SENSOR_NICKNAME = "(no sensor)"
 
 
 class DewkDBError(Exception):
@@ -47,6 +55,15 @@ class DewkDB:
             interval INTEGER,               -- configured seconds between readings
             UNIQUE (sensor_id, reading_ts),
             FOREIGN KEY (sensor_id) REFERENCES Sensor (sensor_id)
+        )""",
+        """CREATE TABLE IF NOT EXISTS EventCause (
+            event_key TEXT PRIMARY KEY,     -- dewkCauses.event_key(): identifies
+                                            -- the event by sensor + window, so a
+                                            -- typed reason survives re-running
+                                            -- the report over another range
+            cause TEXT NOT NULL,
+            source TEXT NOT NULL,           -- 'manual' | 'ai'
+            noted_ts TEXT NOT NULL
         )""",
         "CREATE INDEX IF NOT EXISTS idx_sensor_instrument ON Sensor(instrument_id)",
         "CREATE INDEX IF NOT EXISTS idx_reading_sensor_ts ON Records(sensor_id, reading_ts)",
@@ -160,8 +177,14 @@ class DewkDB:
             rows.append((sensor_id, reading_ts, t, h, interval))
         return rows
 
-    def store_blocks(self, blocks):
+    def store_blocks(self, blocks, keep_no_sensor=True):
         """Store an iterable of interpreter blocks (see Interpreter.to_db_blocks).
+
+        keep_no_sensor : store readings logged while no sensor was attached to
+                         the channel (the DewK's constant sentinel). Kept by
+                         default so a disconnected period stays visible in the
+                         data rather than turning into an unexplained gap later;
+                         pass False to drop them at import as older versions did.
 
         Returns the number of reading rows offered to the DB (duplicates are
         ignored on insert, so this is an upper bound on new rows).
@@ -174,14 +197,13 @@ class DewkDB:
                 humidity = sensor.get("humidity") or []
                 if not temperature and not humidity:
                     continue  # channel not recording -> don't create a phantom sensor
-                if not sensor["model"] and not sensor["serial"]:
-                    # No physical sensor was attached: the DewK still logs a
-                    # constant sentinel (e.g. 1.27 C / 12.7 %). Skip these so the
-                    # database only ever holds real measurements.
+                no_sensor = not sensor["model"] and not sensor["serial"]
+                if no_sensor and not keep_no_sensor:
                     continue
+                nickname = NO_SENSOR_NICKNAME if no_sensor else sensor["nickname"]
                 sensor_id = self._upsert_sensor(
                     instrument_id, sensor["channel"], sensor["model"],
-                    sensor["serial"], sensor["nickname"],
+                    sensor["serial"], nickname,
                 )
                 rows.extend(self._expand_readings(
                     sensor_id, block["start"], block["interval"], temperature, humidity
@@ -251,6 +273,60 @@ class DewkDB:
             "GROUP BY s.sensor_id "
             "ORDER BY i.serial, s.channel"
         )
+
+    # ---- event causes ------------------------------------------------------
+    def get_event_causes(self, keys=None):
+        """Return {event_key: (cause, source)} for `keys`, or for everything.
+
+        Feeds dewkCauses.annotate() as its `overrides` argument.
+        """
+        if keys is None:
+            rows = self.cur.execute(
+                "SELECT event_key, cause, source FROM EventCause").fetchall()
+            return {r["event_key"]: (r["cause"], r["source"]) for r in rows}
+        keys = list(keys)
+        if not keys:
+            return {}
+        out = {}
+        # Chunked to stay clear of SQLite's variable limit on a long report.
+        for i in range(0, len(keys), 500):
+            chunk = keys[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            rows = self.cur.execute(
+                f"SELECT event_key, cause, source FROM EventCause "
+                f"WHERE event_key IN ({placeholders})", chunk).fetchall()
+            out.update({r["event_key"]: (r["cause"], r["source"]) for r in rows})
+        return out
+
+    def set_event_causes(self, causes, source="manual"):
+        """Store {event_key: cause}; a blank cause deletes the stored one.
+
+        Returns the number of keys written. Re-attributing an event overwrites
+        the previous answer rather than accumulating history — the report only
+        ever shows one reason per event.
+        """
+        written = 0
+        noted = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for key, cause in causes.items():
+            if cause is None or not str(cause).strip():
+                self.cur.execute("DELETE FROM EventCause WHERE event_key = ?", (key,))
+                continue
+            self.cur.execute(
+                "INSERT INTO EventCause (event_key, cause, source, noted_ts) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(event_key) DO UPDATE SET "
+                "cause=excluded.cause, source=excluded.source, noted_ts=excluded.noted_ts",
+                (key, str(cause).strip(), source, noted),
+            )
+            written += 1
+        self.con.commit()
+        return written
+
+    def clear_event_causes(self):
+        """Delete every stored cause; returns how many were removed."""
+        cur = self.cur.execute("DELETE FROM EventCause")
+        self.con.commit()
+        return cur.rowcount
 
     # ---- maintenance -------------------------------------------------------
     def purge_older_than(self, days):

@@ -13,17 +13,28 @@ tell a technician *when* conditions were unsuitable for work:
     - "Temp OOT" / "Humidity OOT": a contiguous run of readings outside the
       technician-entered tolerance band.
     - "Gap": a jump between consecutive timestamps larger than the sensor's own
-      cadence -- i.e. missing readings, which also covers periods when the
-      sensor was unplugged (those no-sensor blocks are dropped at import time).
+      cadence -- i.e. missing readings.
+    - "No sensor": a contiguous run of readings the DewK logged while nothing
+      was plugged into that channel. The instrument records a constant sentinel
+      (e.g. 1.27 C / 12.7 %) in that case; those rows are kept at import time
+      (DewkDB.store_blocks) precisely so an unplugged period can be reported as
+      itself instead of surfacing later as an unexplained gap.
 """
 from datetime import datetime
 
 # Indices into a reading row (see module docstring / DewkDB.READING_COLUMNS).
 TS, INSTRUMENT, CHANNEL, NICKNAME, SERIAL, TEMPERATURE, HUMIDITY, INTERVAL = range(8)
 
+# Event type names (also the values rules in dewkCauses match on).
+EVENT_TEMP_OOT = "Temp OOT"
+EVENT_HUM_OOT = "Humidity OOT"
+EVENT_GAP = "Gap"
+EVENT_NO_SENSOR = "No sensor"
+
 # Column order of the rows produced by events_to_rows(), for the GUI table.
 EVENT_COLUMNS = (
-    "Sensor ID", "Serial", "Ch", "Event", "Start", "End", "Duration", "Detail",
+    "Sensor ID", "Serial", "Ch", "Event", "Start", "End", "Duration", "Cause",
+    "Detail",
 )
 
 # OOT reason codes for the deviation-chart report (match dewkXLSXFormatter).
@@ -75,6 +86,26 @@ def _group_by_sensor(rows):
     return groups
 
 
+def is_disconnected(row):
+    """True if this reading was logged with no sensor attached to the channel.
+
+    Such rows are stored with a blank sensor serial (see DewkDB.store_blocks);
+    their temperature/humidity are the instrument's constant sentinel, not a
+    measurement, so they must never be compared against a tolerance band.
+    """
+    return not str(row[SERIAL] or "").strip()
+
+
+def _expected_interval(before, after, fallback):
+    """Cadence governing the spacing between two consecutive readings.
+
+    The coarser of the two configured intervals wins, so a legitimate interval
+    change (5 min -> 15 min) doesn't make the boundary reading look missing.
+    """
+    intervals = [v for v in (before[INTERVAL], after[INTERVAL]) if v]
+    return max(intervals) if intervals else fallback
+
+
 def _threshold_runs(group, value_index, low, high, event_type, unit, display=None):
     """Find contiguous runs of readings whose value is outside [low, high].
 
@@ -106,6 +137,10 @@ def _threshold_runs(group, value_index, low, high, event_type, unit, display=Non
 def _make_threshold_event(run, event_type, low, high, unit, display=None):
     start_row, end_row, worst = run
     start, end = _parse_ts(start_row[TS]), _parse_ts(end_row[TS])
+    # Which side of the band the worst reading fell on, before any unit
+    # conversion (the comparison and the label must agree). Cause rules key off
+    # this, so it is set on every event -- None where the idea doesn't apply.
+    direction = "high" if worst > high else "low"
     if display is not None:
         worst, low, high = display(worst), display(low), display(high)
     return {
@@ -114,6 +149,7 @@ def _make_threshold_event(run, event_type, low, high, unit, display=None):
         "channel": start_row[CHANNEL],
         "instrument": start_row[INSTRUMENT],
         "type": event_type,
+        "direction": direction,
         "start": start,
         "end": end,
         "duration_s": (end - start).total_seconds(),
@@ -139,8 +175,7 @@ def _gap_events(group, gap_factor):
         before, after = group[i - 1], group[i]
         delta = (times[i] - times[i - 1]).total_seconds()
         # Expected cadence across this pair; fall back if an interval is missing.
-        intervals = [v for v in (before[INTERVAL], after[INTERVAL]) if v]
-        expected = max(intervals) if intervals else delta
+        expected = _expected_interval(before, after, delta)
         if expected <= 0 or delta <= expected * gap_factor:
             continue
         missing = max(int(round(delta / expected)) - 1, 1)
@@ -149,7 +184,8 @@ def _gap_events(group, gap_factor):
             "serial": before[SERIAL],
             "channel": before[CHANNEL],
             "instrument": before[INSTRUMENT],
-            "type": "Gap",
+            "type": EVENT_GAP,
+            "direction": None,
             "start": times[i - 1],
             "end": times[i],
             "duration_s": delta,
@@ -158,8 +194,48 @@ def _gap_events(group, gap_factor):
     return events
 
 
+def _no_sensor_events(group, gap_factor):
+    """Collapse a disconnected channel's readings into contiguous runs.
+
+    Every row in `group` was logged with nothing plugged into the channel. A run
+    ends wherever the readings stop arriving at the configured cadence, so an
+    unplug/replug/unplug sequence reports as two events rather than one long one.
+    """
+    if not group:
+        return []
+    times = [_parse_ts(r[TS]) for r in group]
+
+    events = []
+    run_start = 0
+    for i in range(1, len(group) + 1):
+        at_end = i == len(group)
+        if not at_end:
+            expected = _expected_interval(group[i - 1], group[i],
+                                          (times[i] - times[i - 1]).total_seconds())
+            contiguous = (expected <= 0
+                          or (times[i] - times[i - 1]).total_seconds() <= expected * gap_factor)
+            if contiguous:
+                continue
+        first, last = group[run_start], group[i - 1]
+        start, end = times[run_start], times[i - 1]
+        events.append({
+            "nickname": first[NICKNAME],
+            "serial": first[SERIAL],
+            "channel": first[CHANNEL],
+            "instrument": first[INSTRUMENT],
+            "type": EVENT_NO_SENSOR,
+            "direction": None,
+            "start": start,
+            "end": end,
+            "duration_s": (end - start).total_seconds(),
+            "detail": f"{i - run_start} reading(s) logged with no sensor attached",
+        })
+        run_start = i
+    return events
+
+
 def detect_events(rows, temp_limits=None, hum_limits=None, gap_factor=1.5,
-                  detect_gaps=True, temp_unit="C"):
+                  detect_gaps=True, temp_unit="C", detect_no_sensor=True):
     """Return report-ready events for the given readings.
 
     rows        : reading rows in DewkDB.READING_COLUMNS order.
@@ -171,6 +247,11 @@ def detect_events(rows, temp_limits=None, hum_limits=None, gap_factor=1.5,
     detect_gaps : set False to skip gap detection.
     temp_unit   : "C" or "F" -- the unit temp_limits are given in and that
                   temperature events are reported in.
+    detect_no_sensor : set False to ignore readings logged with no sensor
+                  attached instead of reporting them as "No sensor" events.
+
+    Readings from a disconnected channel hold the instrument's sentinel value,
+    not a measurement, so they are never compared against a tolerance band.
 
     Events are returned sorted by start time, then sensor serial.
     """
@@ -186,13 +267,19 @@ def detect_events(rows, temp_limits=None, hum_limits=None, gap_factor=1.5,
 
     events = []
     for group in _group_by_sensor(rows).values():
+        if is_disconnected(group[0]):
+            # Sentinel readings, not measurements: report the disconnection
+            # itself and skip every tolerance/gap check for this group.
+            if detect_no_sensor:
+                events += _no_sensor_events(group, gap_factor)
+            continue
         if temp_c_limits is not None:
             events += _threshold_runs(group, TEMPERATURE, temp_c_limits[0],
-                                      temp_c_limits[1], "Temp OOT",
+                                      temp_c_limits[1], EVENT_TEMP_OOT,
                                       temp_unit_label, temp_display)
         if hum_limits is not None:
             events += _threshold_runs(group, HUMIDITY, hum_limits[0],
-                                      hum_limits[1], "Humidity OOT", "%")
+                                      hum_limits[1], EVENT_HUM_OOT, "%")
         if detect_gaps:
             events += _gap_events(group, gap_factor)
 
@@ -201,7 +288,11 @@ def detect_events(rows, temp_limits=None, hum_limits=None, gap_factor=1.5,
 
 
 def events_to_rows(events):
-    """Flatten event dicts into rows matching EVENT_COLUMNS for the table view."""
+    """Flatten event dicts into rows matching EVENT_COLUMNS for the table view.
+
+    "Cause" is whatever dewkCauses.annotate() attributed to the event, blank
+    when nothing has explained it yet.
+    """
     rows = []
     for e in events:
         rows.append([
@@ -212,9 +303,33 @@ def events_to_rows(events):
             e["start"].strftime(_TS_FORMAT),
             e["end"].strftime(_TS_FORMAT),
             _format_duration(e["duration_s"]),
+            e.get("cause") or "",
             e["detail"],
         ])
     return rows
+
+
+def events_sort_keys(events):
+    """Sortable values parallel to events_to_rows(), for the table's sort role.
+
+    Only the columns whose display text doesn't sort correctly need real values:
+    Duration reads "1h 02m 03s", and Start/End sort better as datetimes than as
+    strings. The rest reuse their displayed text.
+    """
+    keys = []
+    for e in events:
+        keys.append([
+            e["nickname"],
+            e["serial"],
+            e["channel"],
+            e["type"],
+            e["start"],
+            e["end"],
+            e["duration_s"],
+            e.get("cause") or "",
+            e["detail"],
+        ])
+    return keys
 
 
 def oot_readings(rows, temp_limits=None, hum_limits=None, temp_unit="C"):
@@ -232,6 +347,10 @@ def oot_readings(rows, temp_limits=None, hum_limits=None, temp_unit="C"):
                   reported temperature values are shown in (readings are stored
                   in °C).
 
+    Readings logged with no sensor attached are skipped: their values are the
+    instrument's sentinel, and reporting them would fill the deviation chart
+    with excursions that never physically happened.
+
     Each returned row is a dict:
         {serial, date, time, temperature, humidity, reasons}
     with temperature in temp_unit, humidity in %, and reasons a list of
@@ -242,6 +361,8 @@ def oot_readings(rows, temp_limits=None, hum_limits=None, temp_unit="C"):
 
     out = []
     for row in sorted(rows, key=lambda r: (r[SERIAL], _parse_ts(r[TS]))):
+        if is_disconnected(row):
+            continue
         temp = to_display(row[TEMPERATURE]) if row[TEMPERATURE] is not None else None
         hum = row[HUMIDITY]
 

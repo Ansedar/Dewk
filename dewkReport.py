@@ -65,6 +65,19 @@ def _reason_text(reasons):
     return " & ".join(reasons)
 
 
+def _row_reason(row):
+    """The Reason cell for one OOT row.
+
+    A real-world cause attributed by dewkCauses is what the form is actually
+    asking for, so it wins when present; the mechanical HIGH_TEMP / LOW_HUM
+    codes remain the fallback.
+    """
+    cause = row.get("cause")
+    if cause:
+        return str(cause)
+    return _reason_text(row["reasons"])
+
+
 # ---- HTML (preview + Qt print / PDF) ----------------------------------------
 def build_report_html(meta, rows, blank_rows=0):
     """Return the report as an HTML document.
@@ -95,7 +108,7 @@ def build_report_html(meta, rows, blank_rows=0):
             escape(str(r["time"])),
             escape(_temp_text(meta, r["temperature"])),
             escape(_hum_text(r["humidity"])),
-            escape(_reason_text(r["reasons"])),
+            escape(_row_reason(r)),
         ]
         parts.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
     for _ in range(blank_rows):
@@ -164,7 +177,7 @@ def _write_xlsx(wb, ws, meta, rows, blank_rows):
         _write_measure(ws, r, 3, row["temperature"], meta.temp_unit_label,
                        val_left, unit_right)
         _write_measure(ws, r, 5, row["humidity"], "%", val_left, unit_right)
-        ws.write(r, 7, _reason_text(row["reasons"]), unit_right)
+        ws.write(r, 7, _row_reason(row), unit_right)
         r += 1
 
     # A::H format per column, reused for blank template rows.
