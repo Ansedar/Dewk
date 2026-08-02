@@ -367,6 +367,67 @@ def unexplained(events):
     return [e for e in events if not e.get("cause")]
 
 
+# Which event type explains an individual reading flagged with this OOT code.
+_REASON_EVENT_TYPE = {
+    "HIGH_TEMP": "Temp OOT",
+    "LOW_TEMP": "Temp OOT",
+    "HIGH_HUM": "Humidity OOT",
+    "LOW_HUM": "Humidity OOT",
+}
+
+
+def attach_causes_to_oot(oot_rows, events):
+    """Copy each event's cause onto the individual readings inside its window.
+
+    dewkAnalysis.oot_readings() lists one row per offending reading, while a
+    cause is attributed to the contiguous run (the event) those readings form.
+    The deviation chart needs the reason on every row, so this walks each row
+    back to its event. Rows with no matching event are left alone.
+
+    Mutates and returns `oot_rows`.
+    """
+    by_sensor = {}
+    for event in events:
+        if not event.get("cause"):
+            continue
+        key = (str(event.get("serial") or ""), event.get("type"))
+        by_sensor.setdefault(key, []).append(
+            (event["start"], event["end"], event["cause"]))
+    if not by_sensor:
+        return oot_rows
+    for windows in by_sensor.values():
+        windows.sort()
+
+    for row in oot_rows:
+        try:
+            when = datetime.strptime(f"{row['date']} {row['time']}", _TS_FORMAT)
+        except (KeyError, TypeError, ValueError):
+            continue
+        serial = str(row.get("serial") or "")
+        for reason in row.get("reasons", []):
+            windows = by_sensor.get((serial, _REASON_EVENT_TYPE.get(reason)))
+            if not windows:
+                continue
+            cause = _cause_at(windows, when)
+            if cause:
+                row["cause"] = cause
+                break
+    return oot_rows
+
+
+def _cause_at(windows, when):
+    """Cause of the (start, end, cause) window containing `when`, if any.
+
+    Windows for one sensor and event type never overlap -- they are contiguous
+    runs -- so the last one starting at or before `when` is the only candidate.
+    """
+    import bisect
+    i = bisect.bisect_right(windows, (when, datetime.max, "")) - 1
+    if i < 0:
+        return None
+    start, end, cause = windows[i]
+    return cause if start <= when <= end else None
+
 # ---- external AI exchange ----------------------------------------------------
 # The expensive part of asking an AI is sending one line per event: a year of
 # overnight setbacks is thousands of near-identical rows that all get the same
