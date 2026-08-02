@@ -6,3 +6,7 @@
 # Datasource local storage ignored files
 /dataSources/
 /dataSources.local.xml
+# Names the local Python SDK, which only exists in this machine's PyCharm
+# install. Tracking it makes every machine fight over the interpreter entry;
+# each one should point PyCharm at its own .venv instead (see README).
+/misc.xml
