@@ -8,7 +8,7 @@ from dewkdb import DewkDB, DewkDBError
 from dewkQuery import Query, DewkCommError
 from dewkInterpreter import Interpreter
 from dewkAnalysis import (detect_events, events_to_rows, events_sort_keys,
-                          EVENT_COLUMNS, c_to_f, oot_readings)
+                          EVENT_COLUMNS, c_to_f, oot_readings, _parse_ts)
 from dewkReport import (ReportMeta, build_report_html, write_report_xlsx,
                         limits_from_minmax)
 from dewkSerialReset import reset_port, SerialResetError
@@ -20,9 +20,15 @@ import dewkCauses
 from dewkCauses import event_key
 from pathlib import Path
 import configparser
+import urllib.request
+import urllib.parse
 import sys
+import json
 import traceback
-
+from dewkOllama import (
+    check_ollama, list_models, AnalysisWorker,
+    DEFAULT_HOST, DEFAULT_MODEL,
+)
 
 def resource_path(name):
     """Return the path to a bundled resource.
@@ -37,11 +43,31 @@ def resource_path(name):
 # DewkDB.READING_COLUMNS / DewkDB.get_readings()). The temperature column label
 # depends on the active unit, so it is filled in by MainWindow._reading_headers().
 READING_HEADERS = ["Timestamp", "Instrument", "Ch", "Sensor ID", "Serial",
-                   "Temp {unit}", "Humidity %", "Interval s"]
+                   "Temp {unit}", "Humidity %", "Interval s", "Cause"]
 
 # Indices within a reading row / READING_HEADERS.
 TEMP_COLUMN = 5
 SERIAL_COLUMN = 4
+INSTRUMENT_COLUMN = 1
+NICKNAME_COLUMN = 3
+
+# Maps the "Report by" combo selection to a reading-row column index,
+# the table header text, and the event-dict attribute that holds the same value.
+REPORT_COLUMN = {
+    "Sensor Serial": SERIAL_COLUMN,
+    "Instrument Serial": INSTRUMENT_COLUMN,
+    "Sensor ID": NICKNAME_COLUMN,
+}
+REPORT_HEADER = {
+    "Sensor Serial": "Serial",
+    "Instrument Serial": "Instrument",
+    "Sensor ID": "Sensor ID",
+}
+REPORT_ATTR = {
+    "Sensor Serial": "serial",
+    "Instrument Serial": "instrument",
+    "Sensor ID": "nickname",
+}
 
 
 def message_box(parent, icon, title, text,
@@ -983,7 +1009,7 @@ class CauseRulesDialog(QDialog):
         try:
             rules = self._parse()
         except ValueError as e:
-            self.status.setText(f"<span style='color:#b00;'>{e}</span>")
+            self.status.setText(f"<span style='color:#ef5350;'>{e}</span>")
             return None
         self.status.setText(
             f"<span style='color:#070;'>OK — {len(rules)} rule(s).</span>")
@@ -1007,30 +1033,116 @@ class AskAIDialog(QDialog):
     Events are grouped before they leave (see dewkCauses.to_ai_payload), so a
     year of near-identical overnight excursions costs one line rather than
     thousands — that grouping is the whole point of the round trip being cheap.
+
+    Supports two paths:
+      1. Ask Ollama — sends the payload to a local LLM, auto-fills the reply.
+      2. Copy / paste — manual fallback for any external AI assistant.
     """
 
-    def __init__(self, payload, event_count, parent=None):
+    def __init__(self, payload, event_count, patterns=None, weather=None,
+                 ollama_host=DEFAULT_HOST, ollama_model=DEFAULT_MODEL,
+                 parent=None):
         super().__init__(parent)
         self.setWindowTitle("Ask an AI for causes")
-        self.setMinimumSize(680, 620)
+        self.setMinimumSize(720, 780)
         self.result_response = None
+        self._payload = payload
         self._payload_text = dewkCauses.payload_to_text(payload)
-        self._build_ui(payload, event_count)
+        self._patterns = patterns or []
+        self._weather = weather or {}          # FIX: was missing
+        self._ollama_host = ollama_host
+        self._ollama_model = ollama_model
+        self._worker = None
+        self._ai_patterns = []
+        self.result_patterns = []
+        self._build_ui(payload, event_count)   # FIX: was never called
 
+    # ---- UI ----------------------------------------------------------------
     def _build_ui(self, payload, event_count):
         layout = QVBoxLayout(self)
 
         groups = len(payload.get("groups", []))
         summary = QLabel(
             f"<b>{event_count} unexplained event(s)</b> collapsed into "
-            f"<b>{groups} pattern(s)</b>. Copy the question below into any AI "
-            f"assistant, then paste its reply back here — the answer for each "
-            f"pattern is applied to every event in it."
+            f"<b>{groups} pattern(s)</b>. Ask Ollama below, or copy the "
+            f"question into any AI assistant, then paste its reply back here."
         )
         summary.setWordWrap(True)
         layout.addWidget(summary)
 
-        layout.addWidget(QLabel("<b>1. Copy this</b>"))
+        # Detected patterns summary
+        if self._patterns:
+            pat_text = "<b>Detected patterns:</b><ul>"
+            for p in self._patterns[:8]:
+                pat_text += (f"<li>{p['description']} "
+                             f"(confidence: {p['confidence']:.0%})</li>")
+            pat_text += "</ul>"
+            pat_label = QLabel(pat_text)
+            pat_label.setWordWrap(True)
+            pat_label.setStyleSheet(
+                "background: #1a2837; color: #aaccdd; padding: 6px; border-radius: 4px; border: 1px solid #2a4055;")
+            layout.addWidget(pat_label)
+
+        # AI-detected patterns (populated when Ollama returns analysis)
+        self.ai_patterns_label = QLabel("")
+        self.ai_patterns_label.setWordWrap(True)
+        self.ai_patterns_label.setStyleSheet(
+            "background: #1a2e1a; color: #88cc88; padding: 6px; border-radius: 4px; border: 1px solid #2a4a2a;")
+        self.ai_patterns_label.setVisible(False)
+        layout.addWidget(self.ai_patterns_label)
+
+        # Weather summary  (FIX: .pop → .get so caller's dict isn't mutated)
+        if self._weather:
+            place = self._weather.get("_place", "")
+            wx_days = {k: v for k, v in self._weather.items()
+                       if not k.startswith("_")}
+            extreme_days = [d for d, w in wx_days.items() if "EXTREME" in w]
+            wx_text = f"<b>Weather for {place}</b> ({len(wx_days)} days"
+            if extreme_days:
+                wx_text += f", {len(extreme_days)} with extreme conditions"
+            wx_text += "):<ul>"
+            for date in sorted(wx_days)[:10]:
+                wx_text += f"<li>{date}: {wx_days[date]}</li>"
+            if len(wx_days) > 10:
+                wx_text += f"<li>...and {len(wx_days) - 10} more days</li>"
+            wx_text += "</ul>"
+            wx_label = QLabel(wx_text)
+            wx_label.setWordWrap(True)
+            wx_label.setStyleSheet(
+                "background: #2e2818; color: #d4c896; padding: 6px; border-radius: 4px; border: 1px solid #4a4030;")
+            layout.addWidget(wx_label)
+
+        # ---- Ollama controls ----
+        ollama_row = QHBoxLayout()
+
+        ollama_row.addWidget(QLabel("Model:"))
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setMinimumWidth(180)
+        # Seed with the configured default, then probe for the real list
+        self.model_combo.addItem(self._ollama_model)
+        self._refresh_models()
+        self.model_combo.setCurrentText(self._ollama_model)
+        ollama_row.addWidget(self.model_combo, 1)
+
+        refresh_btn = QPushButton("⟳")
+        refresh_btn.setFixedWidth(32)
+        refresh_btn.setToolTip("Refresh model list")
+        refresh_btn.clicked.connect(self._refresh_models)
+        ollama_row.addWidget(refresh_btn)
+
+        self.ask_btn = QPushButton("Ask Ollama")
+        self.ask_btn.clicked.connect(self._on_ask_ollama)
+        ollama_row.addWidget(self.ask_btn)
+
+        layout.addLayout(ollama_row)
+
+        self.ollama_status = QLabel("")
+        self.ollama_status.setWordWrap(True)
+        layout.addWidget(self.ollama_status)
+
+        layout.addWidget(QLabel(
+            "<b>1. Copy this</b> (or use Ask Ollama above)"))
         self.request = QPlainTextEdit()
         self.request.setPlainText(self._payload_text)
         self.request.setReadOnly(True)
@@ -1042,16 +1154,18 @@ class AskAIDialog(QDialog):
         copy_btn = QPushButton("&Copy question to clipboard")
         copy_btn.clicked.connect(self._copy)
         self.copy_note = QLabel("")
-        self.copy_note.setStyleSheet("color: #070;")
+        self.copy_note.setStyleSheet("color: #4caf50;")
         copy_row.addWidget(copy_btn)
         copy_row.addWidget(self.copy_note)
         copy_row.addStretch(1)
         layout.addLayout(copy_row)
 
-        layout.addWidget(QLabel("<b>2. Paste the reply</b>"))
+        layout.addWidget(QLabel(
+            "<b>2. Review the reply</b> (auto-filled by Ollama or pasted)"))
         self.response = QPlainTextEdit()
         self.response.setPlaceholderText(
-            '{\n  "g1": "Overnight HVAC setback",\n  "g2": "Logger powered down"\n}')
+            '{"g1": "Overnight ECU setback during cold snap", '
+            '"g2": "Dehumidifier service missed"}')
         self.response.setFont(font)
         layout.addWidget(self.response, 2)
 
@@ -1062,21 +1176,103 @@ class AskAIDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Apply
             | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(self._apply)
+        buttons.button(
+            QDialogButtonBox.StandardButton.Apply
+        ).clicked.connect(self._apply)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    # ---- Ollama -------------------------------------------------------------
+    def _refresh_models(self):
+        """Re-query Ollama for installed models, repopulate the combo."""
+        models = list_models(self._ollama_host, timeout=4)
+        current = self.model_combo.currentText()
+        self.model_combo.clear()
+        if models:
+            for m in models:
+                self.model_combo.addItem(m)
+        else:
+            self.model_combo.addItem(DEFAULT_MODEL)
+        # Restore selection (or keep default if the saved one isn't installed)
+        if current and self.model_combo.findText(current) >= 0:
+            self.model_combo.setCurrentText(current)
+        elif models:
+            self.model_combo.setCurrentText(models[0])
+        else:
+            self.model_combo.setCurrentText(DEFAULT_MODEL)
+
+    def _on_ask_ollama(self):
+        """Kick off inference on a background thread."""
+        if self._worker is not None and self._worker.isRunning():
+            return  # already in flight
+
+        model = self.model_combo.currentText().strip() or DEFAULT_MODEL
+        self._ollama_model = model  # remember for config save on close
+
+        self.ask_btn.setEnabled(False)
+        self.ollama_status.setText(
+            f"<i>Asking {model}… (this can take a few seconds)</i>")
+        self.ollama_status.setStyleSheet("color: #999;")
+
+        self._worker = AnalysisWorker(
+            self._payload, model=model, host=self._ollama_host,
+            parent=self,
+        )
+        self._worker.analysis_finished.connect(self._on_ollama_analysis)
+        self._worker.error.connect(self._on_ollama_error)
+        self._worker.start()
+
+    def _on_ollama_analysis(self, patterns, causes):
+        """Display AI patterns, fill response box, re-enable button."""
+        self._ai_patterns = patterns
+        self.result_patterns = patterns
+        # Show AI-detected patterns alongside the local ones
+        if patterns:
+            pat_text = "<b>AI-detected patterns:</b><ul>"
+            for p in patterns[:8]:
+                pat_text += (f"<li>{p['description']} "
+                             f"(confidence: {p['confidence']:.0%})</li>")
+            pat_text += "</ul>"
+            self.ai_patterns_label.setText(pat_text)
+            self.ai_patterns_label.setVisible(True)
+        # Fill response box with causes JSON for review/editing
+        self.response.setPlainText(
+            json.dumps(causes, indent=2, ensure_ascii=False))
+        self.ollama_status.setText("✓ Ollama replied — review above, then Apply.")
+        self.ollama_status.setStyleSheet("color: #4caf50;")
+        self.ask_btn.setEnabled(True)
+
+    def _on_ollama_error(self, message):
+        """Show the error, keep the manual paste path open."""
+        self.ollama_status.setText(
+            f"<span style='color:#ef5350;'>⚠ {message}</span><br>"
+            "<i>You can still copy the question and paste a reply manually.</i>")
+        self.ask_btn.setEnabled(True)
+
+    # ---- properties ---------------------------------------------------------
+    @property
+    def ollama_model(self):
+        """The model the user selected — caller saves this to config.ini."""
+        return self.model_combo.currentText().strip() if self.model_combo else ""
+
+    @property
+    def ollama_host(self):
+        return self._ollama_host
+
+    # ---- unchanged originals ------------------------------------------------
     def _copy(self):
         QApplication.clipboard().setText(self._payload_text)
         self.copy_note.setText("Copied ✓")
 
     def _apply(self):
         try:
-            response = dewkCauses.parse_ai_response(self.response.toPlainText())
+            patterns, causes = dewkCauses.parse_ai_analysis(
+                self.response.toPlainText())
         except ValueError as e:
-            self.status.setText(f"<span style='color:#b00;'>{e}</span>")
+            self.status.setText(f"<span style='color:#ef5350;'>{e}</span>")
             return
-        self.result_response = response
+        self.result_response = causes
+        self.result_patterns = patterns or self._ai_patterns
         self.accept()
 
 
@@ -1517,6 +1713,15 @@ class MainWindow(QMainWindow):
         # them without re-running the analysis).
         self.cause_rules = self._load_cause_rules_safe()
         self._current_events = []
+        # The reading rows currently shown (kept so a cause can be typed or the
+        # unit toggled without re-querying the DB) and the event each row belongs
+        # to (None when the reading is inside no event). The table only ever
+        # shows reading rows now; events live as per-row objects so the cause
+        # tools work on selected readings instead of a separate events table.
+        self._current_readings = []
+        self._current_row_events = None
+        # Which field the OOT / events reports group and filter by.
+        self._report_by = "Sensor Serial"
         self.setupUI()
         self.init_statusbar()
         self._startup_purge()
@@ -1576,6 +1781,17 @@ class MainWindow(QMainWindow):
         except configparser.Error:
             return ""
 
+
+    def _read_location(self):
+        """Read the saved location string from config.ini (empty if unset)."""
+        config = configparser.ConfigParser()
+        config.optionxform = str
+        try:
+            config.read(self.CONFIG_FILE)
+            return config.get("default", "location", fallback="").strip()
+        except configparser.Error:
+            return ""
+
     def _read_db_path(self):
         """Read the SQLite path from config.ini (default 'dewkDefaultDB.db')."""
         config = configparser.ConfigParser()
@@ -1614,6 +1830,10 @@ class MainWindow(QMainWindow):
         existing = dialog._read_config()
         existing[key] = value
         dialog._write_config(existing)
+
+    def _save_location(self):
+        """Persist the location field to config.ini."""
+        self._write_config_value("location", self.location_edit.text().strip())
 
     def setupUI(self):
         self.setWindowTitle(dewkMeta.window_title())
@@ -1676,6 +1896,34 @@ class MainWindow(QMainWindow):
         left_side_layout.addWidget(self.unit_toggle)
         left_side_layout.addWidget(view_db_btn)
         left_side_layout.addWidget(find_events_btn)
+
+        # Report-by selector: choose which field the OOT and events reports
+        # group and filter by.
+        report_by_label = QLabel("Report by:")
+        self.report_by_combo = QComboBox()
+        self.report_by_combo.addItems(["Sensor Serial", "Instrument Serial",
+                                        "Sensor ID"])
+        self.report_by_combo.setToolTip(
+            "Choose which field the OOT and events reports group and filter "
+            "by: the sensor's serial, the instrument (reader) serial, or the "
+            "sensor ID (nickname). Filter the table's column first to "
+            "restrict the report to a specific value.")
+        self.report_by_combo.setMaximumWidth(160)
+        self.report_by_combo.setMinimumWidth(140)
+        left_side_layout.addWidget(report_by_label)
+        left_side_layout.addWidget(self.report_by_combo)
+        # Location for weather context (used by Ask AI to correlate events
+        # with local weather conditions). Saved to config.ini.
+        location_label = QLabel("Location:")
+        self.location_edit = QLineEdit(self._read_location())
+        self.location_edit.setPlaceholderText("City, State / Country")
+        self.location_edit.setToolTip(
+            "Enter the facility location (city, state/province, country) so "
+            "the AI can correlate events with local weather conditions.")
+        self.location_edit.setMaximumWidth(160)
+        self.location_edit.editingFinished.connect(self._save_location)
+        left_side_layout.addWidget(location_label)
+        left_side_layout.addWidget(self.location_edit)
         left_side_layout.addStretch(1)
         left_side_layout.setContentsMargins(0, 0, 0, 0)
 
@@ -1685,6 +1933,7 @@ class MainWindow(QMainWindow):
         # cue. Menu-driven jobs (Export) are covered by that guard.
         self._job_controls = [
             retrieveData_btn, view_db_btn, find_events_btn, self.unit_toggle,
+            self.report_by_combo,
         ]
 
         ##      Layout: right side — filter-profile button bar over the table.
@@ -1748,6 +1997,11 @@ class MainWindow(QMainWindow):
         act_export_view.triggered.connect(self.exportCurrentView)
         act_export_form = QAction("Blank log &form…", self)
         act_export_form.triggered.connect(self.exportBlankForm)
+        act_export_events = QAction("&Events report…", self)
+        act_export_events.setStatusTip(
+            "Export the events list (Sensor ID, Serial, Ch, Event, Start, End, "
+            "Duration, Cause, Detail) to Excel. Run 'Find events' first.")
+        act_export_events.triggered.connect(self.exportEventsReport)
         act_export_oot = QAction("&Out-of-tolerance report…", self)
         act_export_oot.setStatusTip(
             "Preview, print or save the SHOP 670 OOT deviation chart for the "
@@ -1759,6 +2013,8 @@ class MainWindow(QMainWindow):
         act_export_blank_oot.triggered.connect(self.exportBlankReport)
         export_menu.addAction(act_export_view)
         export_menu.addAction(act_export_form)
+        export_menu.addSeparator()
+        export_menu.addAction(act_export_events)
         export_menu.addSeparator()
         export_menu.addAction(act_export_oot)
         export_menu.addAction(act_export_blank_oot)
@@ -1939,7 +2195,7 @@ class MainWindow(QMainWindow):
                 "There is no data in the table. Run “View from DB” or a "
                 "filter first.")
             return
-        title = "DewK events" if self._current_view == "events" else "DewK readings"
+        title = "DewK readings"
         path, _ = QFileDialog.getSaveFileName(
             self, "Export to Excel", f"dewk-{DewkDB.todaysdate()}.xlsx",
             "Excel workbook (*.xlsx)")
@@ -1965,6 +2221,42 @@ class MainWindow(QMainWindow):
             critical_box(self, "Export failed", f"Could not write the file:\n{e}")
             return
         info_box(self, "Export complete", f"Saved blank form:\n{path}")
+
+    def exportEventsReport(self, checked=False):
+        """Write the events list to a formatted .xlsx file.
+
+        Columns: Sensor ID, Serial, Ch, Event, Start, End, Duration, Cause,
+        Detail — the format the table used to show. The table always shows
+        reading rows now, so the events format is delivered as an export. Run
+        'Find events' (or apply a filter profile) first.
+        """
+        if not self._current_events:
+            warning_box(
+                self, "No events",
+                "Run 'Find events' (or apply a filter profile) first — "
+                "there are no events to export yet.")
+            return
+        # Filter events by the selected "Report by" field when the table is
+        # filtered to specific values.
+        events = self._current_events
+        values = self._visible_report_values()
+        if values is not None:
+            attr = REPORT_ATTR.get(self._report_by, "serial")
+            events = [e for e in events if str(e.get(attr, "")) in values]
+        rows = events_to_rows(events)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export events to Excel",
+            f"dewk-events-{DewkDB.todaysdate()}.xlsx",
+            "Excel workbook (*.xlsx)")
+        if not path:
+            return
+        try:
+            dewkExport.export_readings(rows, list(EVENT_COLUMNS), path,
+                                       title="DewK events report")
+        except Exception as e:
+            critical_box(self, "Export failed", f"Could not write the file:\n{e}")
+            return
+        info_box(self, "Export complete", f"Saved:\n{path}")
 
     def exportReadings(self, checked=False):
         """Build the SHOP 670 OOT deviation-chart report and open the preview.
@@ -1992,7 +2284,8 @@ class MainWindow(QMainWindow):
             return
 
         unit = profile.unit
-        meta = ReportMeta(area="", unit=unit)
+        serial_label = REPORT_HEADER.get(self._report_by, "Serial")
+        meta = ReportMeta(area="", unit=unit, serial_label=serial_label)
         if temp_limits is not None:
             meta.temp_center, meta.temp_tol = limits_from_minmax(*temp_limits)
         if hum_limits is not None:
@@ -2002,9 +2295,11 @@ class MainWindow(QMainWindow):
 
         start, end = self._range_bounds()
         # The report runs its own query, so it can't inherit the table's column
-        # filters directly — restrict it to the serials the table is showing so
-        # a filtered view and its report agree on which sensors are in scope.
-        serials = self._visible_serials()
+        # filters directly — restrict it to the values the table is showing in
+        # the selected "Report by" column so a filtered view and its report agree.
+        report_col = REPORT_COLUMN.get(self._report_by, SERIAL_COLUMN)
+        report_attr = REPORT_ATTR.get(self._report_by, "serial")
+        values = self._visible_report_values()
         db_filename = self._db_filename
         rules = self.cause_rules
 
@@ -2013,10 +2308,11 @@ class MainWindow(QMainWindow):
             try:
                 cursor = db.get_readings(start, end)
                 rows = db.get_all_data_lines(cursor)
-                if serials is not None:
-                    rows = [r for r in rows if str(r[SERIAL_COLUMN]) in serials]
+                if values is not None:
+                    rows = [r for r in rows if str(r[report_col]) in values]
                 oot = oot_readings(rows, temp_limits=temp_limits,
-                                   hum_limits=hum_limits, temp_unit=unit)
+                                   hum_limits=hum_limits, temp_unit=unit,
+                                   report_column=report_col)
                 # The chart wants a real-world reason per row, but causes are
                 # attributed to the contiguous run a row belongs to — so derive
                 # the events too and copy each one's cause down onto its rows.
@@ -2027,7 +2323,8 @@ class MainWindow(QMainWindow):
             finally:
                 db.close()
             dewkCauses.annotate(events, rules, stored)
-            return dewkCauses.attach_causes_to_oot(oot, events)
+            return dewkCauses.attach_causes_to_oot(oot, events,
+                                                    report_attr=report_attr)
 
         self._start_job(job, self._export_ready, busy_text="Building report…")
 
@@ -2411,23 +2708,67 @@ class MainWindow(QMainWindow):
         self.proxy.invalidate()
         self._refresh_row_count()
 
+    def _show_readings_view(self, rows, row_events=None):
+        """Display reading rows in the 9-column table — the only table view.
+
+        The 9th column ("Cause") shows the cause of the event each reading
+        belongs to, or blank when no event detection has run or the reading
+        is inside no event. `row_events` is the parallel list of per-row
+        event objects that also backs the cause-annotation tools.
+        """
+        self._current_readings = rows
+        self._current_row_events = row_events
+        display = self._display_readings(rows)
+        # Append the Cause column after unit conversion so TEMP_COLUMN is
+        # still correct for _display_readings.
+        if row_events is not None:
+            display = [list(d) + [(e.get("cause") or "") if e else ""]
+                       for d, e in zip(display, row_events)]
+        else:
+            display = [list(d) + [""] for d in display]
+        self._show_table(display, self._reading_headers(), objects=row_events)
+
+    def _events_for_readings(self, rows, events):
+        """Per-row: the event whose [start, end] window contains the reading.
+
+        A reading belongs to an event when its serial matches and its timestamp
+        falls within the event's start..end (inclusive). Readings with no serial
+        (a disconnected channel) never belong to a tolerance/gap event.
+        """
+        by_serial = {}
+        for e in events:
+            by_serial.setdefault(str(e["serial"]), []).append(e)
+        out = []
+        for r in rows:
+            match = None
+            key = str(r[SERIAL_COLUMN] or "")
+            if key:
+                ts = _parse_ts(r[0])
+                for e in by_serial.get(key, ()):
+                    if e["start"] <= ts <= e["end"]:
+                        match = e
+                        break
+            out.append(match)
+        return out
+
     def _visible_rows(self):
         """Rows as the table currently shows them (column filters + sort applied)."""
         return self.proxy.visible_rows()
 
-    def _visible_serials(self):
-        """Serials the table is showing, or None when nothing narrows the scope.
+    def _visible_report_values(self):
+        """Values of the 'Report by' field the table is showing, or None.
 
         Returns None (meaning "every sensor in the range") when no table has
-        been loaded, no column filter is active, or the current table has no
-        Serial column to read — so the out-of-tolerance report behaves exactly
-        as before until the tech actually filters something.
+        been loaded, no column filter is active, or the current table lacks
+        the selected column — so the report behaves as before until the tech
+        actually filters something.
         """
         if self._current_view is None or not self.proxy.active_columns():
             return None
-        if "Serial" not in self.model.headers():
+        header = REPORT_HEADER.get(self._report_by, "Serial")
+        if header not in self.model.headers():
             return None
-        return {str(s) for s in self.proxy.visible_column_values("Serial")}
+        return {str(v) for v in self.proxy.visible_column_values(header)}
 
     # ---- temperature unit --------------------------------------------------
     def _unit_symbol(self):
@@ -2447,11 +2788,17 @@ class MainWindow(QMainWindow):
         self._rerender_current_view()
 
     def _rerender_current_view(self):
-        """Re-run whichever table was last shown so it reflects the unit."""
-        if self._current_view == "readings":
+        """Re-display the current rows so they reflect the unit.
+
+        The table only ever shows reading rows now, so either view re-renders
+        the cached readings in place (no DB round-trip) — a unit toggle is
+        instant. If nothing is cached yet, fall back to a fresh DB read.
+        """
+        if self._current_readings:
+            self._show_readings_view(self._current_readings,
+                                     self._current_row_events)
+        elif self._current_view == "readings":
             self.viewDBBtn()
-        elif self._current_view == "events":
-            self.findEventsBtn(self._active_profile)
 
     def _display_readings(self, rows):
         """Copy reading rows, converting the temperature column to the unit."""
@@ -2486,7 +2833,7 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(object)
     def _readings_loaded(self, data):
-        self._show_table(self._display_readings(data), self._reading_headers())
+        self._show_readings_view(data)
         self.statusLabel.setText(f"Ready — {len(data)} reading(s)")
 
     def findEventsBtn(self, profile=None):
@@ -2531,26 +2878,37 @@ class MainWindow(QMainWindow):
                 stored = db.get_event_causes(event_key(e) for e in events)
             finally:
                 db.close()
-            return dewkCauses.annotate(events, rules, stored)
+            return rows, dewkCauses.annotate(events, rules, stored)
 
         self._start_job(job, self._events_loaded,
                         busy_text="Analyzing readings…")
 
     @pyqtSlot(object)
-    def _events_loaded(self, events):
+    def _events_loaded(self, payload):
+        rows, events = payload
         self._current_events = events
-        self._show_table(events_to_rows(events), list(EVENT_COLUMNS),
-                         events_sort_keys(events), objects=events)
+        # The table always shows reading rows; events are kept as per-row
+        # objects so the cause-annotation tools (right-click, Ask AI) still
+        # work on the readings a tech has selected.
+        row_events = self._events_for_readings(rows, events)
+        self._show_readings_view(rows, row_events)
         suffix = getattr(self, "_pending_event_suffix", "")
         unexplained = len(dewkCauses.unexplained(events))
         note = f", {unexplained} without a cause" if unexplained else ""
         self.statusLabel.setText(
-            f"Ready — {len(events)} event(s){suffix}{note}")
+            f"Ready — {len(rows)} reading(s), {len(events)} event(s)"
+            f"{suffix}{note}")
 
     # ---- causes ------------------------------------------------------------
     def _table_context_menu(self, point):
-        """Right-click menu on the table; only meaningful in the events view."""
-        if self._current_view != "events" or not self._current_events:
+        """Right-click menu: set/clear a cause for the event behind a reading.
+
+        Available whenever event detection has run and the current readings are
+        tagged with their events (Find events / a filter profile). 'Set cause'
+        acts on the event each selected reading belongs to; readings inside no
+        event are ignored.
+        """
+        if not self._current_events or self._current_row_events is None:
             return
         events = self._selected_events()
         if not events:
@@ -2606,10 +2964,10 @@ class MainWindow(QMainWindow):
                 cause = causes[key]
                 event["cause"] = cause or None
                 event["cause_source"] = source if cause else None
-        self._show_table(events_to_rows(self._current_events),
-                         list(EVENT_COLUMNS),
-                         events_sort_keys(self._current_events),
-                         objects=self._current_events)
+        # The table shows readings; refresh it in place so the per-row event
+        # objects (mutated above) stay current for the cause tools.
+        self._show_readings_view(self._current_readings,
+                                 self._current_row_events)
         saved = sum(1 for c in causes.values() if c)
         remaining = len(dewkCauses.unexplained(self._current_events))
         self.statusLabel.setText(
@@ -2628,11 +2986,95 @@ class MainWindow(QMainWindow):
             if self._current_view == "events":
                 self.findEventsBtn(self._active_profile)
 
+    _WMO_CODES = {
+        0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+        45: "Fog", 48: "Depositing rime fog",
+        51: "Light drizzle", 53: "Moderate drizzle", 55: "Dense drizzle",
+        56: "Light freezing drizzle", 57: "Dense freezing drizzle",
+        61: "Slight rain", 63: "Moderate rain", 65: "Heavy rain",
+        66: "Light freezing rain", 67: "Heavy freezing rain",
+        71: "Slight snow", 73: "Moderate snow", 75: "Heavy snow", 77: "Snow grains",
+        80: "Slight rain showers", 81: "Moderate rain showers", 82: "Violent rain showers",
+        85: "Slight snow showers", 86: "Heavy snow showers",
+        95: "Thunderstorm", 96: "Thunderstorm with slight hail", 99: "Thunderstorm with heavy hail",
+    }
+    _EXTREME_CODES = {95, 96, 99}
+
+    def _fetch_weather(self, location, start_date, end_date):
+        """Fetch daily weather summaries from Open-Meteo (free, no API key).
+
+        Returns {date_str: weather_description} or {} on any failure.
+        Runs synchronously with a 10s timeout per call; failures are silent
+        (the AI payload works without weather, just less context).
+        """
+        if not location or not start_date or not end_date:
+            return {}
+        try:
+            # Geocode the location name to lat/lon
+            geo_url = ("https://geocoding-api.open-meteo.com/v1/search?name="
+                       + urllib.parse.quote(location) + "&count=1&language=en&format=json")
+            req = urllib.request.Request(geo_url, headers={"User-Agent": "DewK-Logger/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                geo = json.loads(resp.read().decode())
+            results = geo.get("results") or []
+            if not results:
+                return {}
+            lat, lon = results[0]["latitude"], results[0]["longitude"]
+            resolved_name = results[0].get("name", location)
+            admin1 = results[0].get("admin1", "")
+            country = results[0].get("country", "")
+            place = ", ".join(p for p in (resolved_name, admin1, country) if p)
+
+            # Fetch daily weather for the date range from the archive API
+            weather_url = (
+                f"https://archive-api.open-meteo.com/v1/archive?latitude={lat}"
+                f"&longitude={lon}&start_date={start_date}&end_date={end_date}"
+                f"&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,"
+                f"weather_code,wind_speed_10m_max&timezone=auto")
+            req2 = urllib.request.Request(weather_url, headers={"User-Agent": "DewK-Logger/1.0"})
+            with urllib.request.urlopen(req2, timeout=10) as resp:
+                wx = json.loads(resp.read().decode())
+            daily = wx.get("daily") or {}
+            times = daily.get("time") or []
+            t_max = daily.get("temperature_2m_max") or []
+            t_min = daily.get("temperature_2m_min") or []
+            precip = daily.get("precipitation_sum") or []
+            codes = daily.get("weather_code") or []
+            wind = daily.get("wind_speed_10m_max") or []
+
+            out = {}
+            for i, date in enumerate(times):
+                parts = []
+                if i < len(t_max) and t_max[i] is not None:
+                    parts.append(f"High {t_max[i]:.0f}C")
+                if i < len(t_min) and t_min[i] is not None:
+                    parts.append(f"Low {t_min[i]:.0f}C")
+                if i < len(precip) and precip[i] and precip[i] > 0:
+                    parts.append(f"{precip[i]:.1f}mm precip")
+                if i < len(codes) and codes[i] is not None:
+                    wmo = int(codes[i])
+                    desc = self._WMO_CODES.get(wmo, f"Code {wmo}")
+                    parts.append(desc)
+                    if wmo in self._EXTREME_CODES:
+                        parts.append("(EXTREME)")
+                if i < len(wind) and wind[i] and wind[i] > 30:
+                    parts.append(f"wind {wind[i]:.0f}km/h")
+                out[date] = ", ".join(parts) if parts else "No data"
+            out["_place"] = place  # resolved location name for display
+            return out
+        except Exception:
+            return {}
+
     def askAI(self, checked=False):
-        """Hand the unexplained events to an external AI and take the reply back."""
-        if self._current_view != "events" or not self._current_events:
+        """Hand the unexplained events to an external AI and take the reply back.
+
+        Before building the payload, detected temporal patterns and (when a
+        location is set) local weather data are gathered so the AI can
+        correlate events with environmental conditions.
+        """
+        if not self._current_events:
             warning_box(self, "No events",
-                        "Run “Find events” (or apply a filter profile) first — "
+                        "Run \u201cFind events\u201d (or apply a filter profile) first \u2014 "
                         "there is nothing to explain yet.")
             return
         todo = dewkCauses.unexplained(self._current_events)
@@ -2641,19 +3083,62 @@ class MainWindow(QMainWindow):
                      "Every event already has a cause. Clear one first if you "
                      "want the AI to take another look.")
             return
+
+        # Detect temporal patterns (weekly, monthly, semiannual, yearly),
+        # grouped by instrument serial (most stable identity).
+        patterns = dewkCauses.detect_patterns(self._current_events)
+
+        # Fetch weather for the event date range when a location is set.
+        location = self.location_edit.text().strip()
+        weather = {}
+        if location:
+            start, end = self._range_bounds()
+            # Open-Meteo archive API wants YYYY-MM-DD
+            start_date = start.split(" ")[0] if " " in start else start
+            end_date = end.split(" ")[0] if " " in end else end
+            weather = self._fetch_weather(location, start_date, end_date)
+
+        context = self._ai_context()
+        if weather and weather.get("_place"):
+            context["location"] = weather.pop("_place")
+        if patterns:
+            context["detected_patterns"] = len(patterns)
+
         payload, index = dewkCauses.to_ai_payload(
-            self._current_events, context=self._ai_context())
-        dialog = AskAIDialog(payload, len(todo), self)
+            self._current_events, context=context,
+            patterns=patterns, weather=weather)
+
+        # Read saved Ollama settings from config.ini
+        ollama_host = self._read_ollama_config("ollama_host",
+                                                DEFAULT_HOST)
+        ollama_model = self._read_ollama_config("ollama_model",
+                                                 DEFAULT_MODEL)
+
+        dialog = AskAIDialog(payload, len(todo), patterns, weather,
+                             ollama_host=ollama_host,
+                             ollama_model=ollama_model, parent=self)
         if not dialog.exec() or not dialog.result_response:
             return
+
+        # Save the model the user picked back to config.ini
+        self._write_ollama_config("ollama_model", dialog.ollama_model)
+        self._write_ollama_config("ollama_host", dialog.ollama_host)
+
         causes = dewkCauses.apply_ai_response(dialog.result_response, index)
         if not causes:
             warning_box(
                 self, "Nothing applied",
                 "None of the ids in that reply matched the groups that were "
-                "sent. Ask the AI to reply with the same group ids (g1, g2, …).")
+                "sent. Ask the AI to reply with the same group ids (g1, g2, \u2026).")
             return
         self._store_causes(causes, source="ai")
+
+        # Show AI-detected patterns in the status bar
+        if dialog.result_patterns:
+            count = len(dialog.result_patterns)
+            self.statusLabel.setText(
+                self.statusLabel.text() +
+                f"  |  AI detected {count} additional pattern(s)")
 
     def _ai_context(self):
         """The shared background sent once, instead of repeated per event."""
@@ -2672,7 +3157,24 @@ class MainWindow(QMainWindow):
             if profile.hum_limits():
                 low, high = profile.hum_limits()
                 context["humidity_band"] = f"{low:g}–{high:g} %"
+        location = self.location_edit.text().strip() if hasattr(self, "location_edit") else ""
+        if location:
+            context["location"] = location
         return context
+
+    def _read_ollama_config(self, key, fallback=""):
+        """Read an Ollama setting from the [default] section of config.ini."""
+        config = configparser.ConfigParser()
+        config.optionxform = str
+        try:
+            config.read(self.CONFIG_FILE)
+            return config.get("default", key, fallback=fallback).strip()
+        except configparser.Error:
+            return fallback
+
+    def _write_ollama_config(self, key, value):
+        """Persist an Ollama setting to the [default] section of config.ini."""
+        self._write_config_value(key, value)
 
     def clearStoredCauses(self, checked=False):
         confirm = message_box(

@@ -32,6 +32,7 @@ class ReportMeta:
     hum_center: Optional[float] = None    # None when no humidity tolerance
     hum_tol: Optional[float] = None
     limits_ref: str = "LIMITS ARE IAW NA17-35FR-06"
+    serial_label: str = "Serial"  # header for the first column (report-by field)
 
     @property
     def temp_unit_label(self):
@@ -61,21 +62,30 @@ def _hum_text(value):
     return "" if value is None else f"{value:.1f} %"
 
 
-def _reason_text(reasons):
-    return " & ".join(reasons)
+def _oot_label(reasons):
+    """Compact T / H / H&T label for a row's OOT reason codes."""
+    has_temp = any(r in ("HIGH_TEMP", "LOW_TEMP") for r in reasons)
+    has_hum = any(r in ("HIGH_HUM", "LOW_HUM") for r in reasons)
+    if has_temp and has_hum:
+        return "H&T"
+    if has_temp:
+        return "T"
+    if has_hum:
+        return "H"
+    return ""
 
 
 def _row_reason(row):
     """The Reason cell for one OOT row.
 
     A real-world cause attributed by dewkCauses is what the form is actually
-    asking for, so it wins when present; the mechanical HIGH_TEMP / LOW_HUM
-    codes remain the fallback.
+    asking for, so it wins when present; the compact T/H/H&T label is the
+    fallback for the mechanical HIGH_TEMP / LOW_HUM codes.
     """
     cause = row.get("cause")
     if cause:
         return str(cause)
-    return _reason_text(row["reasons"])
+    return _oot_label(row["reasons"])
 
 
 # ---- HTML (preview + Qt print / PDF) ----------------------------------------
@@ -99,7 +109,7 @@ def build_report_html(meta, rows, blank_rows=0):
         f"<td align='right' valign='top'>{head_right}</td>",
         "</tr></table>",
         "<table border='1' cellspacing='0' cellpadding='3' width='100%'>",
-        "<tr>" + "".join(f"<th>{escape(c)}</th>" for c in COLUMNS) + "</tr>",
+        "<tr>" + "".join(f"<th>{escape(c)}</th>" for c in ((meta.serial_label,) + COLUMNS[1:])) + "</tr>",
     ]
     for r in rows:
         cells = [
@@ -162,7 +172,7 @@ def _write_xlsx(wb, ws, meta, rows, blank_rows):
         f"&R{meta.limits_ref}\n{meta.limits_line()}"
     )
 
-    ws.write('A1', "Serial", bold)
+    ws.write('A1', meta.serial_label, bold)
     ws.write('B1', "Date", bold)
     ws.write('C1', "Time", bold)
     ws.merge_range('D1:E1', "Temperature", bold)

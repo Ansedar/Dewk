@@ -30,6 +30,16 @@ EVENT_TEMP_OOT = "Temp OOT"
 EVENT_HUM_OOT = "Humidity OOT"
 EVENT_GAP = "Gap"
 EVENT_NO_SENSOR = "No sensor"
+EVENT_TEMP_HUM_OOT = "Temp & Humidity OOT"
+
+# Compact display labels for the Event column / report (T, H, H&T).
+_EVENT_DISPLAY = {
+    EVENT_TEMP_OOT: "T",
+    EVENT_HUM_OOT: "H",
+    EVENT_TEMP_HUM_OOT: "H&T",
+    EVENT_GAP: "Gap",
+    EVENT_NO_SENSOR: "No sensor",
+}
 
 # Column order of the rows produced by events_to_rows(), for the GUI table.
 EVENT_COLUMNS = (
@@ -45,6 +55,83 @@ REASON_LOW_HUM = "LOW_HUM"
 
 # Column order of the rows produced by oot_readings() / the export report.
 OOT_COLUMNS = ("Serial", "Date", "Time", "Temperature", "Humidity", "Reason")
+
+def _oot_label(reasons):
+    """Compact T / H / H&T label for a row's OOT reason codes."""
+    has_temp = any(r in (REASON_HIGH_TEMP, REASON_LOW_TEMP) for r in reasons)
+    has_hum = any(r in (REASON_HIGH_HUM, REASON_LOW_HUM) for r in reasons)
+    if has_temp and has_hum:
+        return "H&T"
+    if has_temp:
+        return "T"
+    if has_hum:
+        return "H"
+    return ""
+
+
+def _merge_oot_events(events):
+    """Merge overlapping Temp OOT and Humidity OOT events for the same sensor.
+
+    When both temperature and humidity are out of tolerance at the same time,
+    produce a single combined event (displayed "H&T") instead of two
+    overlapping rows. Non-OOT events (gaps, no-sensor) pass through unchanged.
+    Used only for the events *report*; the internal event list (cause
+    management, AI annotation) keeps the original separate events.
+    """
+    temp_events = [e for e in events if e["type"] == EVENT_TEMP_OOT]
+    hum_events = [e for e in events if e["type"] == EVENT_HUM_OOT]
+    others = [e for e in events if e["type"] not in (EVENT_TEMP_OOT, EVENT_HUM_OOT)]
+
+    if not temp_events or not hum_events:
+        return list(events)  # nothing to merge
+
+    merged = []
+    used_hum = set()
+
+    for te in temp_events:
+        key = (te["serial"], te["channel"])
+        best_i = None
+        best_he = None
+        for i, he in enumerate(hum_events):
+            if i in used_hum:
+                continue
+            if (he["serial"], he["channel"]) != key:
+                continue
+            # Overlap check: [start, end] windows intersect
+            if max(te["start"], he["start"]) <= min(te["end"], he["end"]):
+                best_i = i
+                best_he = he
+                break
+
+        if best_i is not None:
+            used_hum.add(best_i)
+            start = min(te["start"], best_he["start"])
+            end = max(te["end"], best_he["end"])
+            merged.append({
+                "nickname": te["nickname"],
+                "serial": te["serial"],
+                "channel": te["channel"],
+                "instrument": te["instrument"],
+                "type": EVENT_TEMP_HUM_OOT,
+                "direction": None,
+                "start": start,
+                "end": end,
+                "duration_s": (end - start).total_seconds(),
+                "detail": f"{te['detail']} | {best_he['detail']}",
+                "cause": te.get("cause") or best_he.get("cause") or "",
+                "cause_source": te.get("cause_source") or best_he.get("cause_source"),
+            })
+        else:
+            merged.append(te)
+
+    # Add unmatched humidity events
+    for i, he in enumerate(hum_events):
+        if i not in used_hum:
+            merged.append(he)
+
+    all_events = merged + others
+    all_events.sort(key=lambda e: (e["start"], e["serial"]))
+    return all_events
 
 _TS_FORMAT = "%Y-%m-%d %H:%M:%S"
 
@@ -288,18 +375,21 @@ def detect_events(rows, temp_limits=None, hum_limits=None, gap_factor=1.5,
 
 
 def events_to_rows(events):
-    """Flatten event dicts into rows matching EVENT_COLUMNS for the table view.
+    """Flatten event dicts into rows matching EVENT_COLUMNS for the report.
 
-    "Cause" is whatever dewkCauses.annotate() attributed to the event, blank
-    when nothing has explained it yet.
+    Overlapping Temp OOT and Humidity OOT events are merged into a single
+    "H&T" row; standalone events show "T" or "H". Gaps and no-sensor events
+    keep their labels. "Cause" is whatever dewkCauses.annotate() attributed,
+    blank when nothing has explained it yet.
     """
+    events = _merge_oot_events(events)
     rows = []
     for e in events:
         rows.append([
             e["nickname"],
             e["serial"],
             e["channel"],
-            e["type"],
+            _EVENT_DISPLAY.get(e["type"], e["type"]),
             e["start"].strftime(_TS_FORMAT),
             e["end"].strftime(_TS_FORMAT),
             _format_duration(e["duration_s"]),
@@ -307,7 +397,6 @@ def events_to_rows(events):
             e["detail"],
         ])
     return rows
-
 
 def events_sort_keys(events):
     """Sortable values parallel to events_to_rows(), for the table's sort role.
@@ -332,7 +421,7 @@ def events_sort_keys(events):
     return keys
 
 
-def oot_readings(rows, temp_limits=None, hum_limits=None, temp_unit="C"):
+def oot_readings(rows, temp_limits=None, hum_limits=None, temp_unit="C", report_column=SERIAL):
     """Return one report row per reading that is out of tolerance.
 
     Unlike detect_events (which groups OOT readings into contiguous runs), this
@@ -360,7 +449,7 @@ def oot_readings(rows, temp_limits=None, hum_limits=None, temp_unit="C"):
     to_display = c_to_f if temp_unit == "F" else (lambda c: c)
 
     out = []
-    for row in sorted(rows, key=lambda r: (r[SERIAL], _parse_ts(r[TS]))):
+    for row in sorted(rows, key=lambda r: (str(r[report_column]), _parse_ts(r[TS]))):
         if is_disconnected(row):
             continue
         temp = to_display(row[TEMPERATURE]) if row[TEMPERATURE] is not None else None
@@ -383,7 +472,7 @@ def oot_readings(rows, temp_limits=None, hum_limits=None, temp_unit="C"):
 
         ts = _parse_ts(row[TS])
         out.append({
-            "serial": row[SERIAL],
+            "serial": row[report_column],
             "date": ts.strftime("%Y-%m-%d"),
             "time": ts.strftime("%H:%M:%S"),
             "temperature": temp,
