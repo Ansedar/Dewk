@@ -3,6 +3,10 @@ __pycache__/
 *.py[cod]
 .venv/
 
+# PyInstaller build artifacts
+build/
+dist/
+
 # Machine-specific serial/config settings (each system differs)
 config.ini
 
@@ -18,3 +22,4 @@ filter_profiles.json
 *.db-wal
 *.db-shm
 *.db-journal
+Local_Desktop/
