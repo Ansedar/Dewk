@@ -23,6 +23,8 @@ drop-in rather than a rewrite.
 import json
 from dataclasses import dataclass, asdict, field
 from datetime import datetime
+from collections import Counter
+from statistics import median
 from pathlib import Path
 
 RULES_FILE = "cause_rules.json"
@@ -127,8 +129,7 @@ class CauseRule:
 DEFAULT_RULES = [
     CauseRule(
         name="Sensor unplugged",
-        explanation="No sensor was connected to this channel; the instrument "
-                    "logged its sentinel value.",
+        explanation="No sensor connected",
         event_types=["No sensor"],
     ),
     CauseRule(
@@ -144,13 +145,13 @@ DEFAULT_RULES = [
         event_types=["Gap"], max_duration_s=4 * HOUR,
     ),
     CauseRule(
-        name="Weekend HVAC setback",
+        name="Weekend ECU setback",
         explanation="Climate control runs back on weekends; the space drifts "
                     "outside the working-hours band.",
         event_types=["Temp OOT"], weekdays=[5, 6],
     ),
     CauseRule(
-        name="Overnight HVAC setback",
+        name="Overnight ECU setback",
         explanation="Climate control is set back outside working hours.",
         event_types=["Temp OOT"], start_hour_from=18, start_hour_to=6,
     ),
@@ -161,7 +162,7 @@ DEFAULT_RULES = [
         event_types=["Temp OOT"], max_duration_s=1800,
     ),
     CauseRule(
-        name="Extended HVAC fault",
+        name="Extended ECU fault",
         explanation="A long working-hours excursion — climate control was not "
                     "holding the space.",
         event_types=["Temp OOT"], min_duration_s=4 * HOUR,
@@ -367,6 +368,240 @@ def unexplained(events):
     return [e for e in events if not e.get("cause")]
 
 
+# ---- pattern detection ------------------------------------------------------
+# Instruments move less than sensors, so patterns are sought per instrument
+# serial first (most stable identity), then by event type within each.
+# Sensor serials are secondary; sensor IDs (nicknames) are excluded because they
+# are user-editable and sensors can be swapped between instruments.
+
+_DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday",
+              "Friday", "Saturday", "Sunday"]
+_MONTH_NAMES = ["January", "February", "March", "April", "May", "June",
+                "July", "August", "September", "October", "November", "December"]
+
+
+def _inter_event_gaps(group):
+    """Days between consecutive event starts (excludes same-day duplicates)."""
+    gaps = []
+    for i in range(1, len(group)):
+        delta = (group[i]["start"] - group[i - 1]["start"]).total_seconds()
+        days = delta / 86400
+        if days > 0.5:
+            gaps.append(days)
+    return gaps
+
+
+def _gap_stats(gaps):
+    """Median and spread of inter-event gaps, or (None, None)."""
+    if not gaps:
+        return None, None
+    med = median(gaps)
+    spread = max(gaps) - min(gaps) if len(gaps) > 1 else 0
+    return med, spread
+
+
+def _check_weekly(instrument, event_type, group):
+    """Detect weekly recurrence: same weekday clustering or ~7-day gaps."""
+    patterns = []
+    total = len(group)
+    if total < 2:
+        return patterns
+    weekday_counts = Counter(e["start"].weekday() for e in group)
+    top_day, top_count = weekday_counts.most_common(1)[0]
+    if top_count >= 3 and top_count / total >= 0.4:
+        confidence = round(min(top_count / total + 0.15, 0.95), 2)
+        patterns.append({
+            "instrument": instrument,
+            "event_type": event_type,
+            "periodicity": "weekly",
+            "description": (f"{event_type} on instrument {instrument or '(unknown)'} "
+                           f"tends to occur on {_DAY_NAMES[top_day]}s "
+                           f"({top_count}/{total} occurrences)"),
+            "event_count": top_count,
+            "confidence": confidence,
+        })
+    gaps = _inter_event_gaps(group)
+    med, spread = _gap_stats(gaps)
+    if med is not None and 6 <= med <= 8:
+        conf = 0.75 if (spread is None or spread <= 2) else 0.55
+        patterns.append({
+            "instrument": instrument,
+            "event_type": event_type,
+            "periodicity": "weekly",
+            "description": (f"{event_type} on instrument {instrument or '(unknown)'} "
+                           f"recurs approximately weekly (median gap {med:.1f} days, "
+                           f"{len(group)} occurrences)"),
+            "event_count": len(group),
+            "confidence": conf,
+        })
+    return patterns
+
+
+def _check_monthly(instrument, event_type, group):
+    """Detect monthly recurrence: same day-of-month or ~28-31 day gaps."""
+    patterns = []
+    total = len(group)
+    if total < 2:
+        return patterns
+    dom_counts = Counter(e["start"].day for e in group)
+    top_dom, top_count = dom_counts.most_common(1)[0]
+    if top_count >= 2 and top_count / total >= 0.35:
+        confidence = round(min(top_count / total + 0.1, 0.85), 2)
+        patterns.append({
+            "instrument": instrument,
+            "event_type": event_type,
+            "periodicity": "monthly",
+            "description": (f"{event_type} on instrument {instrument or '(unknown)'} "
+                           f"tends to occur around day {top_dom} of the month "
+                           f"({top_count}/{total} occurrences)"),
+            "event_count": top_count,
+            "confidence": confidence,
+        })
+    gaps = _inter_event_gaps(group)
+    med, spread = _gap_stats(gaps)
+    if med is not None and 27 <= med <= 33:
+        conf = 0.7 if (spread is None or spread <= 4) else 0.5
+        patterns.append({
+            "instrument": instrument,
+            "event_type": event_type,
+            "periodicity": "monthly",
+            "description": (f"{event_type} on instrument {instrument or '(unknown)'} "
+                           f"recurs approximately monthly (median gap {med:.1f} days, "
+                           f"{len(group)} occurrences)"),
+            "event_count": len(group),
+            "confidence": conf,
+        })
+    return patterns
+
+
+def _check_semiannual(instrument, event_type, group):
+    """Detect ~180-day recurrence."""
+    patterns = []
+    total = len(group)
+    if total < 2:
+        return patterns
+    gaps = _inter_event_gaps(group)
+    med, spread = _gap_stats(gaps)
+    if med is not None and 170 <= med <= 190:
+        conf = 0.7 if (spread is None or spread <= 20) else 0.5
+        patterns.append({
+            "instrument": instrument,
+            "event_type": event_type,
+            "periodicity": "semiannual (~180 days)",
+            "description": (f"{event_type} on instrument {instrument or '(unknown)'} "
+                           f"recurs approximately every 6 months (median gap "
+                           f"{med:.1f} days, {len(group)} occurrences)"),
+            "event_count": len(group),
+            "confidence": conf,
+        })
+    months_present = sorted({e["start"].month for e in group})
+    if len(months_present) >= 2:
+        found_semi = False
+        for m1 in months_present:
+            for m2 in months_present:
+                if m2 <= m1 or found_semi:
+                    continue
+                if abs(m2 - m1) in (5, 6, 7):
+                    count = sum(1 for e in group if e["start"].month in (m1, m2))
+                    if count >= 2:
+                        patterns.append({
+                            "instrument": instrument,
+                            "event_type": event_type,
+                            "periodicity": "semiannual (~180 days)",
+                            "description": (f"{event_type} on instrument "
+                                           f"{instrument or '(unknown)'} appears in "
+                                           f"both {_MONTH_NAMES[m1 - 1]} and "
+                                           f"{_MONTH_NAMES[m2 - 1]}, suggesting a "
+                                           f"semiannual pattern ({count} occurrences)"),
+                            "event_count": count,
+                            "confidence": 0.6,
+                        })
+                        found_semi = True
+    return patterns
+
+
+def _check_yearly(instrument, event_type, group):
+    """Detect yearly/seasonal recurrence."""
+    patterns = []
+    total = len(group)
+    if total < 2:
+        return patterns
+    month_counts = Counter(e["start"].month for e in group)
+    top_month, top_count = month_counts.most_common(1)[0]
+    if top_count >= 2 and top_count / total >= 0.5:
+        confidence = round(min(top_count / total + 0.1, 0.85), 2)
+        patterns.append({
+            "instrument": instrument,
+            "event_type": event_type,
+            "periodicity": "yearly/seasonal",
+            "description": (f"{event_type} on instrument {instrument or '(unknown)'} "
+                           f"tends to occur in {_MONTH_NAMES[top_month - 1]} "
+                           f"({top_count}/{total} occurrences)"),
+            "event_count": top_count,
+            "confidence": confidence,
+        })
+    gaps = _inter_event_gaps(group)
+    med, spread = _gap_stats(gaps)
+    if med is not None and 350 <= med <= 380:
+        conf = 0.7 if (spread is None or spread <= 30) else 0.5
+        patterns.append({
+            "instrument": instrument,
+            "event_type": event_type,
+            "periodicity": "yearly/seasonal",
+            "description": (f"{event_type} on instrument {instrument or '(unknown)'} "
+                           f"recurs approximately yearly (median gap {med:.1f} days, "
+                           f"{len(group)} occurrences)"),
+            "event_count": len(group),
+            "confidence": conf,
+        })
+    return patterns
+
+
+def detect_patterns(events):
+    """Find recurring temporal patterns, grouped by instrument serial.
+
+    Instruments move less than sensors, so patterns are sought per instrument
+    first (most stable identity). Within each instrument, events are
+    sub-grouped by type, and each group is checked for weekly, monthly,
+    semiannual (~180-day), and yearly periodicity.
+    """
+    by_instrument = {}
+    for e in events:
+        if not isinstance(e.get("start"), datetime):
+            continue
+        inst = str(e.get("instrument") or "")
+        by_instrument.setdefault(inst, {}).setdefault(
+            e.get("type") or "Unknown", []).append(e)
+    patterns = []
+    for inst, by_type in by_instrument.items():
+        for event_type, group in by_type.items():
+            if len(group) < 2:
+                continue
+            group.sort(key=lambda e: e["start"])
+            patterns.extend(_check_weekly(inst, event_type, group))
+            patterns.extend(_check_monthly(inst, event_type, group))
+            patterns.extend(_check_semiannual(inst, event_type, group))
+            patterns.extend(_check_yearly(inst, event_type, group))
+    patterns.sort(key=lambda p: p.get("confidence", 0), reverse=True)
+    return patterns
+
+
+def _flag_combined_events(events):
+    """Mark Temp/Humidity OOT events that overlap the other type on the same sensor."""
+    temp_events = [e for e in events if e.get("type") == "Temp OOT"]
+    hum_events = [e for e in events if e.get("type") == "Humidity OOT"]
+    if not temp_events or not hum_events:
+        return
+    for te in temp_events:
+        for he in hum_events:
+            if (str(te.get("serial") or "") == str(he.get("serial") or "")
+                    and str(te.get("serial") or "")
+                    and _overlaps(te["start"], te["end"], he["start"], he["end"])):
+                te["combined_oot"] = True
+                he["combined_oot"] = True
+                break
+
+
 # Which event type explains an individual reading flagged with this OOT code.
 _REASON_EVENT_TYPE = {
     "HIGH_TEMP": "Temp OOT",
@@ -376,7 +611,7 @@ _REASON_EVENT_TYPE = {
 }
 
 
-def attach_causes_to_oot(oot_rows, events):
+def attach_causes_to_oot(oot_rows, events, report_attr="serial"):
     """Copy each event's cause onto the individual readings inside its window.
 
     dewkAnalysis.oot_readings() lists one row per offending reading, while a
@@ -385,12 +620,15 @@ def attach_causes_to_oot(oot_rows, events):
     back to its event. Rows with no matching event are left alone.
 
     Mutates and returns `oot_rows`.
+    `report_attr` is the event-dict field whose value matches the
+    "serial" field in the OOT rows (default "serial"; use "instrument" or
+    "nickname" when the report is grouped by those).
     """
     by_sensor = {}
     for event in events:
         if not event.get("cause"):
             continue
-        key = (str(event.get("serial") or ""), event.get("type"))
+        key = (str(event.get(report_attr) or ""), event.get("type"))
         by_sensor.setdefault(key, []).append(
             (event["start"], event["end"], event["cause"]))
     if not by_sensor:
@@ -453,15 +691,38 @@ _HOUR_BUCKETS = (
 
 AI_INSTRUCTIONS = (
     "You are helping a metrology technician close out environmental monitoring "
-    "paperwork. Each group below describes one recurring pattern of "
-    "out-of-tolerance readings or missing data from a DewK 1620 "
-    "thermohygrometer logging a workshop/lab area. For each group, give the "
-    "single most likely real-world cause as a short phrase (under 60 "
-    "characters) suitable for a deviation-chart 'Reason' cell — for example "
-    "'Overnight HVAC setback' or 'Sensor cable disconnected'. Reply with ONLY a "
-    "JSON object mapping each group id to its cause, e.g. "
-    '{"g1": "Overnight HVAC setback", "g2": "Logger powered down"}. '
-    "No prose, no markdown fences."
+    "paperwork for a DewK 1620 thermohygrometer logging a workshop/lab area. "
+    "Your task has two parts:\n"
+    "\n"
+    "1. PATTERN DETECTION — Analyze the event_timeline for recurring temporal "
+    "patterns the local detector may have missed: weekly, monthly, seasonal, "
+    "instrument-specific clustering, correlations between event types (e.g. "
+    "gaps always following OOT excursions), or any other non-obvious cyclical "
+    "behavior. Each pattern you find should include the instrument, event type, "
+    "periodicity, a human-readable description, a confidence score (0-1), and "
+    "the number of events it covers. Also review the detected_patterns already "
+    "provided by the local detector — confirm, refine, or supplement them.\n"
+    "\n"
+    "2. CAUSE ATTRIBUTION — For each event group below, provide the most likely "
+    "real-world cause as a concise but specific phrase (up to 120 characters) "
+    "suitable for a deviation-chart Reason cell. Consider the event timeline, "
+    "detected patterns, local weather data, and whether both temperature and "
+    "humidity were simultaneously out of tolerance — simultaneous T+H "
+    "excursions often indicate a shared root cause (storm, power event, ECU "
+    "failure) rather than independent issues. When weather data is provided, "
+    "correlate extreme weather events (cold fronts, storms, heat waves) with "
+    "the OOT readings. When patterns are detected (weekly, monthly, seasonal), "
+    "mention the cyclical nature in the cause.\n"
+    "\n"
+    "Reply with ONLY a JSON object with exactly two keys:\n"
+    "  \"patterns\": a list of objects, each with {instrument, event_type, "
+    "periodicity, description, confidence, event_count}. Use an empty list if "
+    "no additional patterns are found beyond what the local detector already "
+    "reported.\n"
+    "  \"groups\": an object mapping each group id to its cause string, e.g. "
+    "{\"g1\": \"Overnight ECU setback during cold snap\", \"g2\": "
+    "\"Dehumidifier service missed — weekly pattern on Tuesdays\"}.\n"
+    "No prose, no markdown fences, no text outside the JSON object."
 )
 
 
@@ -501,17 +762,58 @@ def _format_duration(seconds):
     return f"{secs}s"
 
 
-def to_ai_payload(events, context=None):
+def build_event_timeline(events):
+    """Build a compact per-instrument event timeline for AI pattern analysis.
+
+    Unlike the grouped payload (which collapses similar events into one entry),
+    this preserves individual event timestamps so an AI can spot temporal
+    patterns the local statistical detector misses: event-type correlations
+    (e.g. gaps always following OOT excursions), clustering around specific
+    times/days, or cascading failures across instruments.
+
+    Returns a list of {"instrument": ..., "events": [...]} sorted by
+    instrument name, with each event list sorted chronologically.
+    """
+    by_instrument = {}
+    for e in events:
+        if not isinstance(e.get("start"), datetime):
+            continue
+        inst = str(e.get("instrument") or "(unknown)")
+        end = e.get("end")
+        by_instrument.setdefault(inst, []).append({
+            "type": e.get("type") or "Unknown",
+            "start": e["start"].strftime("%Y-%m-%d %H:%M"),
+            "end": end.strftime("%Y-%m-%d %H:%M") if isinstance(end, datetime) else "",
+            "direction": e.get("direction"),
+            "duration": _format_duration(e.get("duration_s", 0)),
+            "serial": str(e.get("serial") or ""),
+            "nickname": str(e.get("nickname") or ""),
+            "detail": e.get("detail", ""),
+        })
+    timeline = []
+    for inst in sorted(by_instrument):
+        evts = by_instrument[inst]
+        evts.sort(key=lambda x: x["start"])
+        timeline.append({"instrument": inst, "events": evts})
+    return timeline
+
+
+def to_ai_payload(events, context=None, patterns=None, weather=None):
     """Build the compact request for an external AI, plus the group index.
 
     Returns (payload, index) where payload is a JSON-ready dict and index maps
-    each group id to the list of event_keys it covers, so a one-line-per-group
-    reply can be fanned back out to every event locally.
+    each group id to the list of event_keys it covers.
 
-    Only unexplained events are included — there is no point paying to
-    re-derive what the rules already answered.
+    Only unexplained events are included. ``patterns`` (from detect_patterns)
+    and ``weather`` (a per-day weather dict) are included in the payload when
+    provided so the AI can correlate environmental conditions with the events.
+
+    An ``event_timeline`` is also included: a per-instrument chronological list
+    of all unexplained events with individual timestamps, so the AI can detect
+    temporal patterns the local statistical detector may miss.
     """
     todo = unexplained(events)
+    _flag_combined_events(todo)
     groups = {}
     for event in todo:
         signature = (
@@ -520,13 +822,14 @@ def to_ai_payload(events, context=None):
             _duration_bucket(event.get("duration_s")),
             _hour_bucket(event.get("start")),
             _day_bucket(event.get("start")),
+            bool(event.get("combined_oot")),
         )
         groups.setdefault(signature, []).append(event)
 
     payload_groups, index = [], {}
     for i, (signature, members) in enumerate(sorted(groups.items(), key=str), start=1):
         gid = f"g{i}"
-        event_type, direction, duration_bucket, hour_bucket, day_bucket = signature
+        event_type, direction, duration_bucket, hour_bucket, day_bucket, combined = signature
         sample = members[0]
         durations = [m.get("duration_s") or 0 for m in members]
         entry = {
@@ -536,24 +839,40 @@ def to_ai_payload(events, context=None):
             "when": f"{day_bucket}, {hour_bucket}",
             "typical_duration": duration_bucket,
             "duration_range": f"{_format_duration(min(durations))}"
-                              f"–{_format_duration(max(durations))}",
+                              f"\u2013{_format_duration(max(durations))}",
             "sensors": sorted({str(m.get("nickname") or m.get("serial") or "?")
                                for m in members}),
+            "instruments": sorted({str(m.get("instrument") or "?")
+                                  for m in members}),
             "example": sample.get("detail", ""),
         }
         if direction:
             entry["direction"] = direction
+        if combined:
+            entry["simultaneous_oot"] = ("Both temperature and humidity were out "
+                                         "of tolerance at the same time for these "
+                                         "events — consider a shared root cause "
+                                         "such as a storm, power event, or ECU "
+                                         "failure.")
+        # Per-day weather for the dates these events span
+        if weather:
+            dates = sorted({m["start"].strftime("%Y-%m-%d")
+                           for m in members if isinstance(m.get("start"), datetime)})
+            day_weather = [weather[d] for d in dates if d in weather]
+            if day_weather:
+                entry["weather_during_events"] = day_weather
         payload_groups.append(entry)
         index[gid] = [event_key(m) for m in members]
 
     payload = {
-        "schema": "dewk-cause-request/1",
+        "schema": "dewk-cause-request/3",
         "instructions": AI_INSTRUCTIONS,
         "context": context or {},
+        "detected_patterns": patterns or [],
+        "event_timeline": build_event_timeline(todo),
         "groups": payload_groups,
     }
     return payload, index
-
 
 def payload_to_text(payload):
     """The payload as the text a tech copies into an AI chat."""
@@ -592,20 +911,130 @@ def parse_ai_response(text):
     return out
 
 
+def parse_ai_analysis(text):
+    """Parse a combined AI response containing both patterns and causes.
+
+    The Ollama integration asks the AI for two things in one call: temporal
+    patterns it detected in the event timeline, and a cause for each event
+    group. The expected response format is::
+
+        {
+          "patterns": [
+            {"instrument": "...", "event_type": "...", "periodicity": "...",
+             "description": "...", "confidence": 0.8, "event_count": 5},
+            ...
+          ],
+          "groups": {"g1": "Overnight ECU setback", "g2": "..."}
+        }
+
+    This function splits that into (patterns, causes) where *patterns* is a
+    list of normalised pattern dicts (same shape as detect_patterns output,
+    with an extra ``"source": "ai"`` field) and *causes* is a
+    {group_id_or_event_key: cause} dict ready for apply_ai_response.
+
+    Backward-compatible: if the reply is a flat {group_id: cause} object
+    with no "patterns" or "groups" keys, it is treated as causes-only and
+    ([], causes) is returned — so the manual paste path still works.
+
+    Tolerates markdown fences and surrounding prose (same logic as
+    parse_ai_response). Raises ValueError with an actionable message when
+    the text can't be parsed.
+    """
+    if not text or not text.strip():
+        raise ValueError("Nothing to read — paste the AI's reply first.")
+    body = text.strip()
+    if body.startswith("```"):
+        body = body.split("```")[1]
+        if body.lstrip().startswith("json"):
+            body = body.lstrip()[4:]
+    start, end = body.find("{"), body.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("Couldn't find a JSON object in that reply.")
+    try:
+        raw = json.loads(body[start:end + 1])
+    except json.JSONDecodeError as e:
+        raise ValueError(f"That reply isn't valid JSON: {e}")
+    if not isinstance(raw, dict):
+        raise ValueError("Expected a JSON object, not a list or scalar.")
+
+    # --- patterns ---
+    patterns = []
+    raw_patterns = raw.get("patterns")
+    if isinstance(raw_patterns, list):
+        for p in raw_patterns:
+            if not isinstance(p, dict) or not p.get("description"):
+                continue
+            try:
+                confidence = float(p.get("confidence", 0.5))
+            except (TypeError, ValueError):
+                confidence = 0.5
+            patterns.append({
+                "instrument": str(p.get("instrument") or ""),
+                "event_type": str(p.get("event_type") or ""),
+                "periodicity": str(p.get("periodicity") or "unknown"),
+                "description": str(p["description"]).strip(),
+                "confidence": max(0.0, min(1.0, confidence)),
+                "event_count": int(p.get("event_count", 0) or 0),
+                "source": "ai",
+            })
+
+    # --- causes ---
+    # If the response has a "groups" key, use that; otherwise treat the
+    # whole object as a flat {group_id: cause} mapping (backward compat).
+    raw_groups = raw.get("groups", raw)
+    if raw_groups is raw and ("patterns" in raw or "groups" in raw):
+        # The response had patterns/groups keys but groups was empty/missing.
+        raw_groups = raw.get("groups") or {}
+    causes = {}
+    if isinstance(raw_groups, dict):
+        for key, value in raw_groups.items():
+            if isinstance(value, dict):
+                cause = str(value.get("cause")
+                            or value.get("reason") or "").strip()
+            elif isinstance(value, str):
+                cause = value.strip()
+            else:
+                continue
+            if cause:
+                causes[str(key)] = cause
+
+    if not patterns and not causes:
+        raise ValueError("That reply contained neither patterns nor causes.")
+    return patterns, causes
+
+
 def apply_ai_response(response, index):
     """Fan a per-group AI reply out to {event_key: cause} for every member.
 
-    Unknown ids are ignored rather than fatal: a model that invents an extra
-    group shouldn't cost the tech the answers it got right. Keys that are
-    already event_keys (not group ids) pass straight through, so a reply that
-    addressed individual events still works.
+    Handles two response formats:
+    - Simple: {"g1": "Overnight ECU setback", ...}
+    - Detailed: {"g1": {"cause": "...", "explanation": "..."}, ...}
+    In the detailed format, the "cause" field is extracted as the cause string.
+    Unknown ids are ignored; keys that are already event_keys pass through.
     """
     causes = {}
     known_keys = {k for keys in index.values() for k in keys}
-    for gid, cause in response.items():
+    for gid, value in response.items():
+        # Extract cause string from either flat or nested format
+        if isinstance(value, dict):
+            cause = str(value.get("cause") or value.get("reason") or "").strip()
+        elif isinstance(value, str):
+            cause = value.strip()
+        else:
+            continue
+        if not cause:
+            continue
         if gid in index:
             for key in index[gid]:
                 causes[key] = cause
         elif gid in known_keys:
             causes[gid] = cause
     return causes
+
+
+
+
+
+
+
+
