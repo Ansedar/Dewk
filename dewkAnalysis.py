@@ -374,6 +374,81 @@ def detect_events(rows, temp_limits=None, hum_limits=None, gap_factor=1.5,
     return events
 
 
+def oot_runs(rows, temp_limits=None, hum_limits=None, temp_unit="C"):
+    """Contiguous out-of-tolerance runs per sensor, temperature and humidity merged.
+
+    A run starts at the first reading outside either band and ends at the
+    first reading back inside both (the "end" reading). This backs the
+    compact table view: one row per OOT condition instead of one per reading.
+
+    temp_limits are in `temp_unit`; readings are stored in °C. Disconnected
+    channels are skipped (their values are sentinels, not measurements).
+
+    Each run is a dict: instrument, serial, channel, start, end (timestamps),
+    first_temp / first_hum (the out-of-band values at the start, else None),
+    end_temp / end_hum (the values that came back in, for the parameters that
+    were out, else None), ended (False if still OOT at the end of the data),
+    temp_oot / hum_oot, avg_temp / avg_hum (over the OOT readings, °C / %),
+    and rows (indices into `rows`). Sorted by start, then serial.
+    """
+    if temp_limits is not None and temp_unit == "F":
+        temp_limits = (f_to_c(temp_limits[0]), f_to_c(temp_limits[1]))
+    if temp_limits is None and hum_limits is None:
+        return []
+
+    def out(value, limits):
+        return (limits is not None and value is not None
+                and not limits[0] <= value <= limits[1])
+
+    groups = {}
+    for i, row in enumerate(rows):
+        if not is_disconnected(row):
+            groups.setdefault((row[SERIAL], row[CHANNEL]), []).append(i)
+
+    runs = []
+    for indices in groups.values():
+        indices.sort(key=lambda i: str(rows[i][TS]))
+        run = None
+        for i in indices:
+            row = rows[i]
+            t_out = out(row[TEMPERATURE], temp_limits)
+            h_out = out(row[HUMIDITY], hum_limits)
+            if t_out or h_out:
+                if run is None:
+                    run = {
+                        "instrument": row[INSTRUMENT], "serial": row[SERIAL],
+                        "channel": row[CHANNEL], "start": row[TS],
+                        "first_temp": row[TEMPERATURE] if t_out else None,
+                        "first_hum": row[HUMIDITY] if h_out else None,
+                        "temp_oot": False, "hum_oot": False, "rows": [],
+                    }
+                run["temp_oot"] |= t_out
+                run["hum_oot"] |= h_out
+                run["rows"].append(i)
+            elif run is not None:
+                runs.append(_close_oot_run(run, rows, row))
+                run = None
+        if run is not None:
+            runs.append(_close_oot_run(run, rows, None))
+    runs.sort(key=lambda r: (str(r["start"]), str(r["serial"])))
+    return runs
+
+
+def _close_oot_run(run, rows, end_row):
+    members = [rows[i] for i in run["rows"]]
+    run["ended"] = end_row is not None
+    run["end"] = end_row[TS] if end_row is not None else members[-1][TS]
+    run["end_temp"] = (end_row[TEMPERATURE]
+                       if end_row is not None and run["temp_oot"] else None)
+    run["end_hum"] = (end_row[HUMIDITY]
+                      if end_row is not None and run["hum_oot"] else None)
+    temps = [r[TEMPERATURE] for r in members if r[TEMPERATURE] is not None]
+    hums = [r[HUMIDITY] for r in members if r[HUMIDITY] is not None]
+    run["avg_temp"] = sum(temps) / len(temps) if temps else None
+    run["avg_hum"] = sum(hums) / len(hums) if hums else None
+    return run
+
+
 def events_to_rows(events):
     """Flatten event dicts into rows matching EVENT_COLUMNS for the report.
 

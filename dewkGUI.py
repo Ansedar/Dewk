@@ -1,3 +1,5 @@
+from tkinter import dialog
+
 from PyQt6.QtGui import *
 from PyQt6.QtWidgets import *
 from PyQt6.QtCore import *
@@ -8,7 +10,8 @@ from dewkdb import DewkDB, DewkDBError
 from dewkQuery import Query, DewkCommError
 from dewkInterpreter import Interpreter
 from dewkAnalysis import (detect_events, events_to_rows, events_sort_keys,
-                          EVENT_COLUMNS, c_to_f, oot_readings, _parse_ts)
+                          EVENT_COLUMNS, c_to_f, oot_readings, oot_runs,
+                          EVENT_GAP, _parse_ts)
 from dewkReport import (ReportMeta, build_report_html, write_report_xlsx,
                         limits_from_minmax)
 from dewkSerialReset import reset_port, SerialResetError
@@ -20,6 +23,7 @@ import dewkCauses
 from dewkCauses import event_key
 from pathlib import Path
 import configparser
+import sqlite3
 import urllib.request
 import urllib.parse
 import sys
@@ -44,6 +48,10 @@ def resource_path(name):
 # depends on the active unit, so it is filled in by MainWindow._reading_headers().
 READING_HEADERS = ["Timestamp", "Instrument", "Ch", "Sensor ID", "Serial",
                    "Temp {unit}", "Humidity %", "Interval s", "Cause"]
+
+# Columns of the compact view: one row per out-of-tolerance condition.
+COMPACT_HEADERS = ["Instrument", "Start", "1st OOT", "End", "End reading",
+                   "Sensor Serial", "Avg T", "Avg H"]
 
 # Indices within a reading row / READING_HEADERS.
 TEMP_COLUMN = 5
@@ -145,7 +153,7 @@ def offer_port_reset(parent, port, error_text=None):
     """
     if not port:
         warning_box(parent, "No port",
-                    "No COM port is set. Choose one in Preferences first.")
+                    "No COM port is set. Choose one in Comms first.")
         return False
     intro = f"{error_text}\n\n" if error_text else ""
     answer = message_box(
@@ -203,7 +211,7 @@ class Job(QObject):
             self.signals.result.emit(result)
 
 
-class PreferencesDialog(QDialog):
+class CommsDialog(QDialog):
     """Edit the serial settings in config.ini and test the DewK connection.
 
     The COM port must match the port the DewK is physically connected to; the
@@ -227,7 +235,7 @@ class PreferencesDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Preferences")
+        self.setWindowTitle("Comms")
         self.setMinimumWidth(340)
         self._cfg = self._read_config()
         self._build_form()
@@ -587,6 +595,108 @@ class SensorListDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class InstrumentAliasDialog(QDialog):
+    """Give each instrument (reader) a nickname to show instead of its serial.
+
+    Lists every instrument serial the database knows, plus any that already
+    have an alias, and lets the tech add serials by hand — e.g. to name a
+    reader before its first download. Known serials are fixed; added rows can
+    be edited or removed. Blank aliases are dropped on save.
+    """
+
+    def __init__(self, known_serials, aliases, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Instrument aliases")
+        self.setMinimumSize(460, 340)
+        self.result_aliases = dict(aliases)
+        self._known = set(known_serials)
+
+        layout = QVBoxLayout(self)
+        hint = QLabel(
+            "Set a nickname for each instrument. Turn on "
+            "<b>View ▸ Show instrument aliases</b> to see it in the table "
+            "instead of the instrument ID.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(0, 2)
+        self.table.setHorizontalHeaderLabels(["Instrument ID", "Alias"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        for serial in sorted(self._known | set(aliases)):
+            self._append_row(serial, aliases.get(serial, ""),
+                             editable_id=serial not in self._known)
+        self.table.resizeColumnToContents(0)
+        layout.addWidget(self.table)
+
+        row_btns = QHBoxLayout()
+        add_btn = QPushButton("Add instrument")
+        add_btn.clicked.connect(self._add)
+        remove_btn = QPushButton("Remove")
+        remove_btn.setToolTip(
+            "Remove an instrument added by hand (a known instrument's alias "
+            "is cleared instead).")
+        remove_btn.clicked.connect(self._remove)
+        row_btns.addWidget(add_btn)
+        row_btns.addWidget(remove_btn)
+        row_btns.addStretch(1)
+        layout.addLayout(row_btns)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._save_and_close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _append_row(self, serial, alias, editable_id):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        id_item = QTableWidgetItem(serial)
+        if not editable_id:
+            id_item.setFlags(id_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            id_item.setToolTip("Known instrument (from downloaded data)")
+        self.table.setItem(row, 0, id_item)
+        self.table.setItem(row, 1, QTableWidgetItem(alias))
+        return row
+
+    def _add(self):
+        row = self._append_row("", "", editable_id=True)
+        self.table.setCurrentCell(row, 0)
+        self.table.editItem(self.table.item(row, 0))
+
+    def _remove(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        for row in rows:
+            serial = self.table.item(row, 0).text().strip()
+            if serial in self._known:
+                self.table.item(row, 1).setText("")
+            else:
+                self.table.removeRow(row)
+
+    def _save_and_close(self):
+        aliases = {}
+        seen = set()
+        for row in range(self.table.rowCount()):
+            serial = self.table.item(row, 0).text().strip()
+            alias = self.table.item(row, 1).text().strip()
+            if not serial:
+                if alias:
+                    warning_box(self, "Missing instrument ID",
+                                f"The alias “{alias}” has no instrument ID.")
+                    return
+                continue
+            if serial in seen:
+                warning_box(self, "Duplicate instrument",
+                            f"Instrument “{serial}” is listed more than once.")
+                return
+            seen.add(serial)
+            if alias:
+                aliases[serial] = alias
+        self.result_aliases = aliases
+        self.accept()
+
+
 class DeviceSettingsDialog(QDialog):
     """Read and change editable settings on the DewK 1620.
 
@@ -856,11 +966,17 @@ class FilterProfileDialog(QDialog):
         for w in self._editor_widgets:
             w.setEnabled(on)
 
-    def _refresh_list(self):
+    def _refresh_list(self, row=None):
+        # clear() drops the current row, so restore it (silently) afterwards;
+        # otherwise currentRow() reads -1 and Delete has nothing to act on.
+        if row is None:
+            row = self.list_widget.currentRow()
         self.list_widget.blockSignals(True)
         self.list_widget.clear()
         for p in self._profiles:
             self.list_widget.addItem(p.name or "(unnamed)")
+        if 0 <= row < self.list_widget.count():
+            self.list_widget.setCurrentRow(row)
         self.list_widget.blockSignals(False)
 
     @staticmethod
@@ -900,7 +1016,7 @@ class FilterProfileDialog(QDialog):
     def _on_select(self, index):
         # Persist edits to the profile we are leaving before showing the new one.
         self._commit_editor()
-        self._refresh_list()
+        self._refresh_list(index)
         self._current_index = index
         if 0 <= index < len(self._profiles):
             self._set_editor_enabled(True)
@@ -915,16 +1031,17 @@ class FilterProfileDialog(QDialog):
         self.list_widget.setCurrentRow(len(self._profiles) - 1)
 
     def _delete(self):
-        idx = self.list_widget.currentRow()
+        idx = self._current_index
         if not (0 <= idx < len(self._profiles)):
             return
         del self._profiles[idx]
+        # Drop the editor's link to the deleted profile so nothing is committed back.
         self._current_index = -1
-        self._refresh_list()
-        if self._profiles:
-            self.list_widget.setCurrentRow(min(idx, len(self._profiles) - 1))
-        else:
-            self._set_editor_enabled(False)
+        new_row = min(idx, len(self._profiles) - 1)
+        self._refresh_list(new_row)
+        # Load directly: the restored row may equal the old one, so
+        # currentRowChanged would not fire.
+        self._on_select(new_row)
 
     def _save_and_close(self):
         self._commit_editor()
@@ -1374,7 +1491,7 @@ class HelpDialog(QDialog):
             <ol>
               <li>Connect the DewK to this PC with the RS-232 serial cable (or a
                   USB-to-serial adapter).</li>
-              <li>Open <b>Settings &rarr; Preferences</b>.</li>
+              <li>Open <b>Settings &rarr; Comms</b>.</li>
               <li>Choose the <b>COM port</b> the DewK is on from the port list.
                   Leave <code>Baud&nbsp;=&nbsp;9600</code> unless you changed it on
                   the instrument &mdash; the two must match.</li>
@@ -1401,7 +1518,7 @@ class HelpDialog(QDialog):
               the menu exits.
             </p>
             <p>The DewK's <code>Baud</code> must match the <b>Baud</b> set in
-            Preferences (9600).</p>
+            Comms (9600).</p>
         """),
         ("Retrieving data from the DewK", """
             <ol>
@@ -1461,7 +1578,7 @@ class HelpDialog(QDialog):
         """),
         ("Backing up and restoring the database", """
             <p>The database file currently in use is shown and set in
-            <b>Settings &rarr; Preferences</b> (the <b>Database file</b>
+            <b>Settings &rarr; Comms</b> (the <b>Database file</b>
             field).</p>
             <ul>
               <li><b>File &rarr; Back up database</b> writes a single, consistent
@@ -1473,8 +1590,8 @@ class HelpDialog(QDialog):
                   because this overwrites the live data.</li>
             </ul>
         """),
-        ("Settings and Preferences", """
-            <p><b>Settings &rarr; Preferences</b> holds:</p>
+        ("Settings and Comms", """
+            <p><b>Settings &rarr; Comms</b> holds:</p>
             <ul>
               <li>the <b>database file</b> in use;</li>
               <li>the default <b>temperature unit</b> (&deg;F or &deg;C);</li>
@@ -1722,6 +1839,14 @@ class MainWindow(QMainWindow):
         self._current_row_events = None
         # Which field the OOT / events reports group and filter by.
         self._report_by = "Sensor Serial"
+        # {instrument serial: alias}, and whether the table shows the alias in
+        # place of the instrument ID (View ▸ Show instrument aliases).
+        self.instrument_aliases = self._load_instrument_aliases_safe()
+        self.show_instrument_aliases = self._read_config_bool(
+            "showInstrumentAliases", False)
+        # Compact view: one row per OOT condition instead of one per reading.
+        self.compact_view = False
+        self._compact_note = ""
         self.setupUI()
         self.init_statusbar()
         self._startup_purge()
@@ -1733,6 +1858,12 @@ class MainWindow(QMainWindow):
             # Non-fatal, and this runs before the status bar exists: start with
             # no profiles rather than blocking the whole app.
             return []
+
+    def _load_instrument_aliases_safe(self):
+        try:
+            return self.database.get_instrument_aliases()
+        except (DewkDBError, sqlite3.Error):
+            return {}
 
     def _load_cause_rules_safe(self):
         """Load cause rules, falling back to the shipped defaults if unreadable.
@@ -1825,8 +1956,8 @@ class MainWindow(QMainWindow):
         return raw.lower() in ("1", "true", "yes", "on")
 
     def _write_config_value(self, key, value):
-        """Persist a single [default] key using the PreferencesDialog writer."""
-        dialog = PreferencesDialog(self)
+        """Persist a single [default] key using the CommsDialog writer."""
+        dialog = CommsDialog(self)
         existing = dialog._read_config()
         existing[key] = value
         dialog._write_config(existing)
@@ -1937,8 +2068,7 @@ class MainWindow(QMainWindow):
         ]
 
         ##      Layout: right side — filter-profile button bar over the table.
-        # OOT tolerances used to live on the left panel; they are now named
-        # profiles (Filters menu) surfaced here as one button each.
+        # OOT profiles (Filters menu) surfaced here as one button each.
         # The table is wired once: a filter proxy sits between the view and the
         # data, and _show_table only ever swaps the proxy's *source* model, so
         # sorting and column filters survive a refresh.
@@ -1995,8 +2125,6 @@ class MainWindow(QMainWindow):
         export_menu = file_menu.addMenu("&Export")
         act_export_view = QAction("Current view to &Excel…", self)
         act_export_view.triggered.connect(self.exportCurrentView)
-        act_export_form = QAction("Blank log &form…", self)
-        act_export_form.triggered.connect(self.exportBlankForm)
         act_export_events = QAction("&Events report…", self)
         act_export_events.setStatusTip(
             "Export the events list (Sensor ID, Serial, Ch, Event, Start, End, "
@@ -2012,17 +2140,16 @@ class MainWindow(QMainWindow):
             "Print a blank SHOP <SHOP_ID> deviation chart to fill in by hand.")
         act_export_blank_oot.triggered.connect(self.exportBlankReport)
         export_menu.addAction(act_export_view)
-        export_menu.addAction(act_export_form)
         export_menu.addSeparator()
         export_menu.addAction(act_export_events)
         export_menu.addSeparator()
         export_menu.addAction(act_export_oot)
         export_menu.addAction(act_export_blank_oot)
 
-        # --- Settings: preferences, device settings, port reset, purge ------
+        # --- Settings: Comms, device settings, port reset, purge ------
         settings_menu = menu.addMenu("&Settings")
-        btn_preferences = QAction("&Preferences", self)
-        btn_preferences.triggered.connect(self.onBtnActionPreferencesClick)
+        btn_comms = QAction("&Comms", self)
+        btn_comms.triggered.connect(self.onBtnActionCommsClick)
         act_device = QAction("&Device settings…", self)
         act_device.setStatusTip("Read and change settings on the DewK 1620.")
         act_device.triggered.connect(self.deviceSettings)
@@ -2034,7 +2161,7 @@ class MainWindow(QMainWindow):
         act_purge = QAction("&Purge old data now…", self)
         act_purge.setStatusTip("Permanently delete readings older than a chosen age.")
         act_purge.triggered.connect(self.purgeNow)
-        settings_menu.addAction(btn_preferences)
+        settings_menu.addAction(btn_comms)
         settings_menu.addAction(act_device)
         settings_menu.addAction(btn_reset_port)
         settings_menu.addSeparator()
@@ -2051,6 +2178,11 @@ class MainWindow(QMainWindow):
             "Edit the rules that turn an out-of-tolerance period or gap into a "
             "real-world reason.")
         act_rules.triggered.connect(self.manageCauseRules)
+        act_apply_causes = QAction("A&pply causes", self)
+        act_apply_causes.setStatusTip(
+            "Attribute a real-world reason to each out-of-tolerance period or "
+            "gap found by the last filter / Find events.")
+        act_apply_causes.triggered.connect(self.applyCauses)
         act_ai = QAction("Ask &AI…", self)
         act_ai.setStatusTip(
             "Send the events nothing has explained yet to an AI assistant, "
@@ -2060,6 +2192,7 @@ class MainWindow(QMainWindow):
         act_clear_causes.setStatusTip(
             "Forget every cause typed by hand or applied from an AI reply.")
         act_clear_causes.triggered.connect(self.clearStoredCauses)
+        causes_menu.addAction(act_apply_causes)
         causes_menu.addAction(act_rules)
         causes_menu.addAction(act_ai)
         causes_menu.addSeparator()
@@ -2070,6 +2203,18 @@ class MainWindow(QMainWindow):
         act_sensors = QAction("&Known sensors…", self)
         act_sensors.triggered.connect(self.knownSensors)
         view_menu.addAction(act_sensors)
+        act_aliases = QAction("&Instrument aliases…", self)
+        act_aliases.setStatusTip(
+            "Give each instrument a nickname to show instead of its ID.")
+        act_aliases.triggered.connect(self.manageInstrumentAliases)
+        view_menu.addAction(act_aliases)
+        self.act_show_aliases = QAction("&Show instrument aliases", self)
+        self.act_show_aliases.setCheckable(True)
+        self.act_show_aliases.setChecked(self.show_instrument_aliases)
+        self.act_show_aliases.setStatusTip(
+            "Show each instrument's alias in the table instead of its ID.")
+        self.act_show_aliases.toggled.connect(self.toggleInstrumentAliases)
+        view_menu.addAction(self.act_show_aliases)
 
         btn_about = QAction("&About", self)
         btn_about.triggered.connect(self.about)
@@ -2140,14 +2285,14 @@ class MainWindow(QMainWindow):
         if self._current_view == "readings":
             self.viewDBBtn()
 
-    def onBtnActionPreferencesClick(self, c):
+    def onBtnActionCommsClick(self, c):
         # Edit config.ini (COM port, baud, parity, timeout, flow control) and
         # test the DewK connection from within the GUI. config.ini is git-ignored
         # because it is machine-specific, so each tech configures their serial
         # settings here rather than editing the file by hand.
         # TODO (later): also expose DB path/filename and DewK device settings
         # (sensor nicknames, reader options) via serialized messages to the 1620.
-        dialog = PreferencesDialog(self)
+        dialog = CommsDialog(self)
         if dialog.exec():
             # Adopt the (possibly changed) default unit and re-render.
             new_unit = self._read_temp_unit()
@@ -2207,20 +2352,6 @@ class MainWindow(QMainWindow):
             critical_box(self, "Export failed", f"Could not write the file:\n{e}")
             return
         info_box(self, "Export complete", f"Saved:\n{path}")
-
-    def exportBlankForm(self, checked=False):
-        """Write an empty, printable log form to a chosen .xlsx file."""
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export blank form", "dewk-log-form.xlsx",
-            "Excel workbook (*.xlsx)")
-        if not path:
-            return
-        try:
-            dewkExport.export_blank_form(path)
-        except Exception as e:
-            critical_box(self, "Export failed", f"Could not write the file:\n{e}")
-            return
-        info_box(self, "Export complete", f"Saved blank form:\n{path}")
 
     def exportEventsReport(self, checked=False):
         """Write the events list to a formatted .xlsx file.
@@ -2376,6 +2507,25 @@ class MainWindow(QMainWindow):
     def knownSensors(self, checked=False):
         SensorListDialog(self.database, self).exec()
 
+    def manageInstrumentAliases(self, checked=False):
+        dialog = InstrumentAliasDialog(self.database.list_instrument_serials(),
+                                       self.instrument_aliases, self)
+        if not dialog.exec():
+            return
+        try:
+            self.database.set_instrument_aliases(dialog.result_aliases)
+        except (DewkDBError, sqlite3.Error) as e:
+            critical_box(self, "Could not save aliases", str(e))
+            return
+        self.instrument_aliases = dialog.result_aliases
+        if self.show_instrument_aliases:
+            self._rerender_current_view()
+
+    def toggleInstrumentAliases(self, on):
+        self.show_instrument_aliases = bool(on)
+        self._write_config_value("showInstrumentAliases", "true" if on else "false")
+        self._rerender_current_view()
+
     def purgeNow(self, checked=False):
         """Prompt for an age and permanently delete readings older than it."""
         default_days = self._read_config_int("purgeDays", 0)
@@ -2428,7 +2578,7 @@ class MainWindow(QMainWindow):
 
     def _rebuild_filter_bar(self):
         """Rebuild the bar above the table: profile buttons, then table tools.
-
+        This is the filter bar above the table view aera: profile buttons, then table tools.
         The right-hand end always carries the column-filter controls, so the
         tech can see how much the table is hiding and undo it in one click.
         """
@@ -2449,6 +2599,15 @@ class MainWindow(QMainWindow):
         self.row_count_label = QLabel("")
         self.row_count_label.setStyleSheet("color: gray;")
         self.filter_bar.addWidget(self.row_count_label)
+        self.compact_btn = QPushButton("Compact")
+        self.compact_btn.setCheckable(True)
+        self.compact_btn.setChecked(self.compact_view)
+        self.compact_btn.setToolTip(
+            "Show one row per out-of-tolerance condition (start, first OOT "
+            "reading, end, averages) instead of every reading. Needs a filter "
+            "profile applied.")
+        self.compact_btn.toggled.connect(self.toggleCompact)
+        self.filter_bar.addWidget(self.compact_btn)
         self.clear_filters_btn = QPushButton("Clear column filters")
         self.clear_filters_btn.setToolTip(
             "Remove every column filter set from the table headers (▼).")
@@ -2464,8 +2623,8 @@ class MainWindow(QMainWindow):
         total = self.model.rowCount()
         shown = self.proxy.rowCount()
         filtered = bool(self.proxy.active_columns())
-        label.setText(f"{shown} of {total} rows  " if filtered
-                      else f"{total} rows  ")
+        label.setText((f"{shown} of {total} rows  " if filtered
+                       else f"{total} rows  ") + self._compact_note)
         btn = getattr(self, "clear_filters_btn", None)
         if btn is not None:
             btn.setEnabled(filtered)
@@ -2718,6 +2877,10 @@ class MainWindow(QMainWindow):
         """
         self._current_readings = rows
         self._current_row_events = row_events
+        if self.compact_view:
+            self._show_compact_view(rows, row_events)
+            return
+        self._compact_note = ""
         display = self._display_readings(rows)
         # Append the Cause column after unit conversion so TEMP_COLUMN is
         # still correct for _display_readings.
@@ -2727,6 +2890,74 @@ class MainWindow(QMainWindow):
         else:
             display = [list(d) + [""] for d in display]
         self._show_table(display, self._reading_headers(), objects=row_events)
+
+    def toggleCompact(self, on):
+        self.compact_view = bool(on)
+        self._rerender_current_view()
+
+    def _compact_limits(self):
+        """(temp_limits, hum_limits, unit) of the applied profile, or None.
+
+        Only an events view produced by a filter profile has tolerance bands
+        to compare against; plain readings / gap-only Find events do not.
+        """
+        profile = self._active_profile
+        if self._current_view != "events" or profile is None:
+            return None
+        temp, hum = profile.temp_limits(), profile.hum_limits()
+        if temp is None and hum is None:
+            return None
+        return temp, hum, profile.unit
+
+    def _format_tq(self, temp, hum):
+        """'T 78.40°F, H 62.1%' for whichever of the two values is given."""
+        parts = []
+        if temp is not None:
+            if self.temp_unit == "F":
+                temp = c_to_f(temp)
+            parts.append(f"T {temp:.2f}{self._unit_symbol()}")
+        if hum is not None:
+            parts.append(f"H {hum:.1f}%")
+        return ", ".join(parts)
+
+    def _show_compact_view(self, rows, row_events):
+        """One row per OOT condition, temperature and humidity merged.
+
+        Each row's object is the list of events its readings belong to, so the
+        right-click cause tools still work on a compact row.
+        """
+        limits = self._compact_limits()
+        runs = oot_runs(rows, *limits) if limits else []
+        self._compact_note = ("" if limits else
+                              "Compact view needs a filter profile applied  ")
+        aliases = self.instrument_aliases if self.show_instrument_aliases else {}
+        display, objects = [], []
+        for run in runs:
+            instrument = aliases.get(str(run["instrument"]), run["instrument"])
+            avg_t = run["avg_temp"]
+            if avg_t is not None and self.temp_unit == "F":
+                avg_t = c_to_f(avg_t)
+            end_reading = (self._format_tq(run["end_temp"], run["end_hum"])
+                           if run["ended"] else "still OOT")
+            display.append([
+                instrument, run["start"],
+                self._format_tq(run["first_temp"], run["first_hum"]),
+                run["end"], end_reading, run["serial"],
+                None if avg_t is None else round(avg_t, 2),
+                None if run["avg_hum"] is None else round(run["avg_hum"], 1),
+            ])
+            if row_events is not None:
+                # Every event of this sensor overlapping the run — a merged
+                # temperature + humidity run belongs to both events.
+                start = _parse_ts(run["start"])
+                last = _parse_ts(rows[run["rows"][-1]][0])
+                objects.append([
+                    e for e in self._current_events
+                    if str(e["serial"]) == str(run["serial"])
+                    and e["start"] <= last and start <= e["end"]
+                    and e["type"] != EVENT_GAP])
+        self._show_table(display, list(COMPACT_HEADERS),
+                         objects=objects if row_events is not None else None)
 
     def _events_for_readings(self, rows, events):
         """Per-row: the event whose [start, end] window contains the reading.
@@ -2766,9 +2997,20 @@ class MainWindow(QMainWindow):
         if self._current_view is None or not self.proxy.active_columns():
             return None
         header = REPORT_HEADER.get(self._report_by, "Serial")
+        if self.compact_view and header == "Serial":
+            header = "Sensor Serial"
         if header not in self.model.headers():
             return None
-        return {str(v) for v in self.proxy.visible_column_values(header)}
+        values = {str(v) for v in self.proxy.visible_column_values(header)}
+        if (REPORT_COLUMN.get(self._report_by) == INSTRUMENT_COLUMN
+                and self.show_instrument_aliases):
+            # The column shows aliases, but the report filters raw serials.
+            serials = set()
+            for v in values:
+                matches = [s for s, a in self.instrument_aliases.items() if a == v]
+                serials.update(matches or [v])
+            values = serials
+        return values
 
     # ---- temperature unit --------------------------------------------------
     def _unit_symbol(self):
@@ -2801,14 +3043,21 @@ class MainWindow(QMainWindow):
             self.viewDBBtn()
 
     def _display_readings(self, rows):
-        """Copy reading rows, converting the temperature column to the unit."""
-        if self.temp_unit != "F":
+        """Copy reading rows for display: temperature in the active unit and,
+        when View ▸ Show instrument aliases is on, the alias in place of the
+        instrument ID (instruments without one keep their ID)."""
+        to_f = self.temp_unit == "F"
+        aliases = self.instrument_aliases if self.show_instrument_aliases else {}
+        if not to_f and not aliases:
             return rows
         out = []
         for row in rows:
             row = list(row)
-            if row[TEMP_COLUMN] is not None:
+            if to_f and row[TEMP_COLUMN] is not None:
                 row[TEMP_COLUMN] = c_to_f(row[TEMP_COLUMN])
+            if aliases:
+                row[INSTRUMENT_COLUMN] = aliases.get(
+                    str(row[INSTRUMENT_COLUMN]), row[INSTRUMENT_COLUMN])
             out.append(row)
         return out
 
@@ -2863,22 +3112,21 @@ class MainWindow(QMainWindow):
         # events back, not the profile that produced them).
         self._pending_event_suffix = f" [{profile.name}]" if profile else ""
         db_filename = self._db_filename
-        rules = self.cause_rules
 
+        # Detection only — causes are attributed separately by
+        # Causes ▸ Apply causes (applyCauses).
         def job(signals):
             db = DewkDB(db_filename)
             try:
                 cursor = db.get_readings(start, end)
                 rows = db.get_all_data_lines(cursor)
-                # Limits are given in the profile's unit; detect_events converts
-                # them to stored °C for comparison and reports in that unit.
-                events = detect_events(rows, temp_limits=temp_limits,
-                                       hum_limits=hum_limits, temp_unit=unit)
-                signals.phase.emit("Attributing causes…")
-                stored = db.get_event_causes(event_key(e) for e in events)
             finally:
                 db.close()
-            return rows, dewkCauses.annotate(events, rules, stored)
+            # Limits are given in the profile's unit; detect_events converts
+            # them to stored °C for comparison and reports in that unit.
+            events = detect_events(rows, temp_limits=temp_limits,
+                                   hum_limits=hum_limits, temp_unit=unit)
+            return rows, events
 
         self._start_job(job, self._events_loaded,
                         busy_text="Analyzing readings…")
@@ -2893,11 +3141,46 @@ class MainWindow(QMainWindow):
         row_events = self._events_for_readings(rows, events)
         self._show_readings_view(rows, row_events)
         suffix = getattr(self, "_pending_event_suffix", "")
+        self.statusLabel.setText(
+            f"Ready — {len(rows)} reading(s), {len(events)} event(s)"
+            f"{suffix}")
+
+    def applyCauses(self, checked=False):
+        """Attribute a cause to every event the last filter / Find events found.
+
+        Precedence is manual → correlation → AI → rule (see dewkCauses.annotate).
+        Kept apart from findEventsBtn so applying a filter only finds the
+        out-of-tolerance periods; the tech chooses when to explain them.
+        """
+        if not self._current_events:
+            warning_box(self, "No events",
+                        "Apply a filter profile (or run “Find events”) "
+                        "first — there are no events to explain yet.")
+            return
+        events = self._current_events
+        db_filename = self._db_filename
+        rules = self.cause_rules
+
+        def job(signals):
+            db = DewkDB(db_filename)
+            try:
+                stored = db.get_event_causes(event_key(e) for e in events)
+            finally:
+                db.close()
+            # In place: the per-row event objects in the table are these dicts.
+            return dewkCauses.annotate(events, rules, stored)
+
+        self._start_job(job, self._causes_applied,
+                        busy_text="Attributing causes…")
+
+    @pyqtSlot(object)
+    def _causes_applied(self, events):
+        self._show_readings_view(self._current_readings,
+                                 self._current_row_events)
         unexplained = len(dewkCauses.unexplained(events))
         note = f", {unexplained} without a cause" if unexplained else ""
         self.statusLabel.setText(
-            f"Ready — {len(rows)} reading(s), {len(events)} event(s)"
-            f"{suffix}{note}")
+            f"Ready — causes applied to {len(events)} event(s){note}")
 
     # ---- causes ------------------------------------------------------------
     def _table_context_menu(self, point):
@@ -2931,9 +3214,11 @@ class MainWindow(QMainWindow):
         """
         events = []
         for index in self.data_view.selectionModel().selectedRows():
-            event = self.model.object_at(self.proxy.mapToSource(index).row())
-            if event is not None:
-                events.append(event)
+            obj = self.model.object_at(self.proxy.mapToSource(index).row())
+            # A compact row stands for several readings, hence several events.
+            for event in (obj if isinstance(obj, list) else [obj]):
+                if event is not None and all(event is not e for e in events):
+                    events.append(event)
         return events
 
     def _set_cause_for(self, events):
@@ -2983,8 +3268,8 @@ class MainWindow(QMainWindow):
             except OSError as e:
                 critical_box(self, "Could not save cause rules", str(e))
                 return
-            if self._current_view == "events":
-                self.findEventsBtn(self._active_profile)
+            if self._current_view == "events" and self._current_events:
+                self.applyCauses()
 
     _WMO_CODES = {
         0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
@@ -3192,8 +3477,8 @@ class MainWindow(QMainWindow):
         finally:
             db.close()
         self.statusLabel.setText(f"Ready — cleared {removed} stored cause(s)")
-        if self._current_view == "events":
-            self.findEventsBtn(self._active_profile)
+        if self._current_view == "events" and self._current_events:
+            self.applyCauses()
 
 
 if __name__ == '__main__':

@@ -65,6 +65,12 @@ class DewkDB:
             source TEXT NOT NULL,           -- 'manual' | 'ai'
             noted_ts TEXT NOT NULL
         )""",
+        """CREATE TABLE IF NOT EXISTS InstrumentAlias (
+            serial TEXT PRIMARY KEY,        -- instrument (reader) serial; not a
+                                            -- foreign key, so an alias can be set
+                                            -- before that reader's first download
+            alias TEXT NOT NULL
+        )""",
         "CREATE INDEX IF NOT EXISTS idx_sensor_instrument ON Sensor(instrument_id)",
         "CREATE INDEX IF NOT EXISTS idx_reading_sensor_ts ON Records(sensor_id, reading_ts)",
         "CREATE INDEX IF NOT EXISTS idx_reading_ts ON Records(reading_ts)",
@@ -273,6 +279,36 @@ class DewkDB:
             "GROUP BY s.sensor_id "
             "ORDER BY i.serial, s.channel"
         )
+
+    # ---- instrument aliases ------------------------------------------------
+    def list_instrument_serials(self):
+        """Serials of every instrument (reader) on record, sorted."""
+        rows = self.cur.execute(
+            "SELECT serial FROM Instrument ORDER BY serial").fetchall()
+        return [r["serial"] for r in rows]
+
+    def get_instrument_aliases(self):
+        """Return {instrument serial: alias}."""
+        rows = self.cur.execute(
+            "SELECT serial, alias FROM InstrumentAlias").fetchall()
+        return {r["serial"]: r["alias"] for r in rows}
+
+    def set_instrument_aliases(self, aliases):
+        """Replace every stored alias with {serial: alias}.
+
+        Blank serials or aliases are skipped, so clearing an alias in the
+        dialog removes it. Returns the number stored.
+        """
+        clean = {str(k).strip(): str(v).strip()
+                 for k, v in aliases.items()
+                 if k is not None and v is not None
+                 and str(k).strip() and str(v).strip()}
+        self.cur.execute("DELETE FROM InstrumentAlias")
+        self.cur.executemany(
+            "INSERT INTO InstrumentAlias (serial, alias) VALUES (?, ?)",
+            clean.items())
+        self.con.commit()
+        return len(clean)
 
     # ---- event causes ------------------------------------------------------
     def get_event_causes(self, keys=None):
