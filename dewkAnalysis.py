@@ -500,7 +500,7 @@ def oot_readings(rows, temp_limits=None, hum_limits=None, temp_unit="C", report_
     """Return one report row per reading that is out of tolerance.
 
     Unlike detect_events (which groups OOT readings into contiguous runs), this
-    lists every offending reading individually -- the form SHOP <SHOP_ID>'s deviation
+    lists every offending reading individually -- the form the deviation
     chart expects (see dewkXLSXFormatter.getOOTRows).
 
     rows        : reading rows in DewkDB.READING_COLUMNS order.

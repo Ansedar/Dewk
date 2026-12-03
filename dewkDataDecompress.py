@@ -208,4 +208,8 @@ class DecompressToDB:
 
 
 if __name__ == '__main__':
-    dewk = DecompressToDB('dewkData/test.loo')
+    import sys
+    if len(sys.argv) != 2:
+        print("usage: python dewkDataDecompress.py <dump.loo>", file=sys.stderr)
+        raise SystemExit(2)
+    dewk = DecompressToDB(sys.argv[1])

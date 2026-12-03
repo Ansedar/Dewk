@@ -15,7 +15,7 @@
 PyQt6==6.11.0
 pyserial==3.5
 openpyxl==3.1.5      # dewkExport.py  - current view / blank log form
-XlsxWriter==3.2.9    # dewkReport.py  - SHOP <SHOP_ID> OOT deviation chart
+XlsxWriter==3.2.9    # dewkReport.py  - OOT deviation chart
 
 # --- optional: USBSerialResetter.py, a standalone Windows USB-adapter utility -
 # Not imported by the app (dewkGUI uses dewkSerialReset.py, which is pure

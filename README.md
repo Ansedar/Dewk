@@ -79,6 +79,8 @@ error = replace
 tempUnit = F        ; F or C — default display unit
 dbPath = dewkDefaultDB.db   ; SQLite database file the app uses
 purgeDays = 0       ; auto-delete readings older than N days on startup (0 = keep all)
+shopId =            ; OOT chart header; blank prints <SHOP_ID>
+limitsReference =   ; document the tolerances follow; blank prints <LIMITS_REFERENCE>
 ```
 
 > The **Preferences** dialog (Settings menu) edits these values from within the

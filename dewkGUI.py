@@ -13,7 +13,7 @@ from dewkAnalysis import (detect_events, events_to_rows, events_sort_keys,
                           EVENT_COLUMNS, c_to_f, oot_readings, oot_runs,
                           EVENT_GAP, _parse_ts)
 from dewkReport import (ReportMeta, build_report_html, write_report_xlsx,
-                        limits_from_minmax)
+                        limits_from_minmax, load_report_identity)
 from dewkSerialReset import reset_port, SerialResetError
 from dewkConstants import TIME_INTERVAL_LIST
 import dewkMeta
@@ -299,6 +299,28 @@ class CommsDialog(QDialog):
         )
         form.addRow("Data retention (days)", self.retention_edit)
 
+        # --- Report header ---------------------------------------------------
+        # Shop id and the limits citation are deployment-specific. They stay out
+        # of the repository: blank fields print the neutral placeholders.
+        form.addRow(QLabel("<b>Report header</b>"))
+
+        self.shop_edit = QLineEdit(self._cfg.get("shopId", ""))
+        self.shop_edit.setPlaceholderText("<SHOP_ID>")
+        self.shop_edit.setToolTip(
+            "Printed as SHOP:<id> on the out-of-tolerance deviation chart. "
+            "Leave blank to keep the <SHOP_ID> placeholder."
+        )
+        form.addRow("Shop ID", self.shop_edit)
+
+        self.limits_ref_edit = QLineEdit(self._cfg.get("limitsReference", ""))
+        self.limits_ref_edit.setPlaceholderText("<LIMITS_REFERENCE>")
+        self.limits_ref_edit.setToolTip(
+            "Citation printed on the deviation chart (the document the "
+            "tolerances follow). Leave blank to keep the <LIMITS_REFERENCE> "
+            "placeholder."
+        )
+        form.addRow("Limits reference", self.limits_ref_edit)
+
         # --- Import ----------------------------------------------------------
         form.addRow(QLabel("<b>Import</b>"))
 
@@ -398,6 +420,8 @@ class CommsDialog(QDialog):
         return {
             "tempUnit": self.UNIT_OPTIONS[self.unit_edit.currentIndex()][1],
             "purgeDays": self.retention_edit.text().strip() or "0",
+            "shopId": self.shop_edit.text().strip(),
+            "limitsReference": self.limits_ref_edit.text().strip(),
             "storeNoSensorBlocks": "1" if self.no_sensor_edit.isChecked() else "0",
             "port": self.port_edit.currentText().strip(),
             "baud": self.baud_edit.currentText().strip(),
@@ -1462,7 +1486,7 @@ class HelpDialog(QDialog):
 
     TOPICS = [
         ("What this program is for", """
-            <p><b>Dewk</b> is the SHOP&nbsp;<SHOP_ID> database manager for the
+            <p><b>Dewk</b> is the database manager for the
             environmental data (temperature and humidity) logged by the
             Fluke&nbsp;DewK&nbsp;1620A thermohygrometers in the workspaces.</p>
             <p>Its job is to <b>back up, sort, and store</b> the readings pulled
@@ -1570,7 +1594,7 @@ class HelpDialog(QDialog):
                   report&hellip;</b>. Type the <b>Area</b> into the header field;
                   the preview updates live.</li>
               <li>From the preview, <b>Print</b>, <b>Save as Excel</b>, or
-                  <b>Save as PDF</b> the SHOP&nbsp;<SHOP_ID> deviation chart, or
+                  <b>Save as PDF</b> the out-of-tolerance deviation chart, or
                   <b>Print a blank template</b> to fill in by hand.</li>
             </ol>
             <p>For an empty form without pulling data, use
@@ -1595,6 +1619,10 @@ class HelpDialog(QDialog):
             <ul>
               <li>the <b>database file</b> in use;</li>
               <li>the default <b>temperature unit</b> (&deg;F or &deg;C);</li>
+              <li>the report header <b>shop id</b> and <b>limits reference</b>
+                  (left blank, the chart prints the placeholders
+                  <code>&lt;SHOP_ID&gt;</code> and
+                  <code>&lt;LIMITS_REFERENCE&gt;</code>);</li>
               <li>all <b>serial parameters</b> &mdash; port, baud, parity, byte
                   size, stop bits, timeout, and flow control.</li>
             </ul>
@@ -2132,12 +2160,12 @@ class MainWindow(QMainWindow):
         act_export_events.triggered.connect(self.exportEventsReport)
         act_export_oot = QAction("&Out-of-tolerance report…", self)
         act_export_oot.setStatusTip(
-            "Preview, print or save the SHOP <SHOP_ID> OOT deviation chart for the "
+            "Preview, print or save the OOT deviation chart for the "
             "current range and filter profile.")
         act_export_oot.triggered.connect(self.exportReadings)
         act_export_blank_oot = QAction("Blank OOT report &template…", self)
         act_export_blank_oot.setStatusTip(
-            "Print a blank SHOP <SHOP_ID> deviation chart to fill in by hand.")
+            "Print a blank OOT deviation chart to fill in by hand.")
         act_export_blank_oot.triggered.connect(self.exportBlankReport)
         export_menu.addAction(act_export_view)
         export_menu.addSeparator()
@@ -2389,8 +2417,13 @@ class MainWindow(QMainWindow):
             return
         info_box(self, "Export complete", f"Saved:\n{path}")
 
+    def _new_report_meta(self, **kwargs):
+        """ReportMeta with shop id and limits citation read from config.ini."""
+        shop_id, limits_ref = load_report_identity(self.CONFIG_FILE)
+        return ReportMeta(shop_id=shop_id, limits_ref=limits_ref, **kwargs)
+
     def exportReadings(self, checked=False):
-        """Build the SHOP <SHOP_ID> OOT deviation-chart report and open the preview.
+        """Build the OOT deviation-chart report and open the preview.
 
         An OOT chart needs a tolerance band, so its limits come from a filter
         profile (Filters menu): the active profile if one is applied, otherwise
@@ -2416,7 +2449,7 @@ class MainWindow(QMainWindow):
 
         unit = profile.unit
         serial_label = REPORT_HEADER.get(self._report_by, "Serial")
-        meta = ReportMeta(area="", unit=unit, serial_label=serial_label)
+        meta = self._new_report_meta(area="", unit=unit, serial_label=serial_label)
         if temp_limits is not None:
             meta.temp_center, meta.temp_tol = limits_from_minmax(*temp_limits)
         if hum_limits is not None:
@@ -2462,14 +2495,14 @@ class MainWindow(QMainWindow):
     @pyqtSlot(object)
     def _export_ready(self, rows):
         meta = getattr(self, "_pending_export_meta", None) \
-            or ReportMeta(area="", unit=self.temp_unit)
+            or self._new_report_meta(area="", unit=self.temp_unit)
         self.statusLabel.setText(
             f"Ready — {len(rows)} out-of-tolerance reading(s)")
         ExportDialog(meta, rows, self).exec()
 
     def exportBlankReport(self, checked=False):
         """Open the report preview with no data so a blank template can print."""
-        ExportDialog(ReportMeta(area="", unit=self.temp_unit), [], self).exec()
+        ExportDialog(self._new_report_meta(area="", unit=self.temp_unit), [], self).exec()
 
     def _choose_profile_for_report(self):
         """Ask which filter profile's tolerances to use for the OOT report.

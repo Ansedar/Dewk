@@ -262,7 +262,11 @@ class Interpreter(dewkDataDecompress.DecompressToDB):
 
 
 if __name__ == '__main__':
-    dewk = Interpreter('dewkData/test.loo')
+    import sys
+    if len(sys.argv) != 2:
+        print("usage: python dewkInterpreter.py <dump.loo>", file=sys.stderr)
+        raise SystemExit(2)
+    dewk = Interpreter(sys.argv[1])
     dewk.start()
     dewkData = dewk.get_data()
     print(dewkData)

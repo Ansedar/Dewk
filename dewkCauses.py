@@ -1,8 +1,8 @@
 """Attribute a real-world reason to each out-of-tolerance period or data gap.
 
 dewkAnalysis says *what* happened and *when* ("Temp OOT, 10:00-10:25, worst
-29.9 C"). This module says *why*, which is what the SHOP <SHOP_ID> paperwork actually
-asks for. Three sources, in decreasing order of authority:
+29.9 C"). This module says *why*, which is what the deviation-chart paperwork
+actually asks for. Three sources, in decreasing order of authority:
 
     manual       a technician typed it. Nothing overrides a human.
     correlation  derived from the data itself. Currently: a gap that overlaps a

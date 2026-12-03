@@ -12,13 +12,15 @@ import os
 import sys
 import tempfile
 import zipfile
+from html import escape
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dewkAnalysis import (oot_readings, REASON_HIGH_TEMP, REASON_LOW_TEMP,
                           REASON_HIGH_HUM, REASON_LOW_HUM)
 from dewkReport import (ReportMeta, build_report_html, write_report_xlsx,
-                        limits_from_minmax)
+                        limits_from_minmax, load_report_identity,
+                        DEFAULT_SHOP_ID, DEFAULT_LIMITS_REFERENCE)
 
 # Reading rows in DewkDB.READING_COLUMNS order:
 #   reading_ts, instrument, channel, nickname, serial, temperature(°C), humidity, interval
@@ -75,12 +77,37 @@ def test_build_report_html_has_header_and_rows():
                        temp_unit="F")
     html = build_report_html(meta, oot)
 
-    assert "SHOP:<SHOP_ID>" in html
+    # The retired workplace id and citation are split so a history rewrite that
+    # replaces those exact strings does not rewrite these assertions into the
+    # placeholders the report now prints.
+    retired_shop = "SHOP:" + "670"
+    retired_citation = "NA17-" + "35FR-06"
+    assert f"SHOP:{escape(DEFAULT_SHOP_ID)}" in html
+    assert retired_shop not in html
+    assert retired_citation not in html
+    assert escape(DEFAULT_LIMITS_REFERENCE) in html
     assert "AREA:Bldg 5" in html
     assert "GRAPH DEVIATION CHART OOT" in html
     assert "TEMP:72.5" in html and "HUM:40" in html
-    for reason in (REASON_HIGH_TEMP, REASON_LOW_HUM, REASON_LOW_TEMP):
-        assert reason in html
+    # The chart prints a compact T / H / H&T label, not the HIGH_TEMP code.
+    assert "<td>T</td>" in html
+    assert "<td>H</td>" in html
+    assert "<td>H&amp;T</td>" in html
+
+
+def test_load_report_identity_uses_config_or_placeholders():
+    path = tempfile.mktemp(suffix=".ini")
+    try:
+        assert load_report_identity(path) == (DEFAULT_SHOP_ID, DEFAULT_LIMITS_REFERENCE)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("[default]\nshopId = LAB-A\nlimitsReference = LOCAL-SPEC-1\n")
+        assert load_report_identity(path) == ("LAB-A", "LOCAL-SPEC-1")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("[default]\nshopId = \nlimitsReference = \n")
+        assert load_report_identity(path) == (DEFAULT_SHOP_ID, DEFAULT_LIMITS_REFERENCE)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def test_write_report_xlsx_produces_valid_workbook():
@@ -97,6 +124,12 @@ def test_write_report_xlsx_produces_valid_workbook():
         with zipfile.ZipFile(path) as z:
             names = z.namelist()
             assert any(n.startswith("xl/worksheets/") for n in names)
+            blob = b"".join(z.read(n) for n in names)
+            assert b"SHOP:" + b"670" not in blob
+            assert b"NA17-" + b"35FR-06" not in blob
+            # xlsxwriter stores the header as XML, so < and > are escaped.
+            assert b"SHOP:&lt;SHOP_ID&gt;" in blob
+            assert b"&lt;LIMITS_REFERENCE&gt;" in blob
     finally:
         if os.path.exists(path):
             os.remove(path)
@@ -109,6 +142,8 @@ if __name__ == "__main__":
     print("oot_readings celsius + single limit: OK")
     test_build_report_html_has_header_and_rows()
     print("build_report_html: OK")
+    test_load_report_identity_uses_config_or_placeholders()
+    print("load_report_identity: OK")
     test_write_report_xlsx_produces_valid_workbook()
     print("write_report_xlsx: OK")
     print("All report tests passed.")
